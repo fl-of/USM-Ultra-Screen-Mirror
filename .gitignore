@@ -1,0 +1,14 @@
+# Cargo build artefacts
+/target
+
+# Rust
+**/*.rs.bk
+*.pdb
+
+# Probe output (logs and generated test streams)
+/usm-probe
+*.h264
+
+# Editor / OS
+*.swp
+.DS_Store

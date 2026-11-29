@@ -1,1 +1,0 @@
-/home/floter/code/usb_transfer\ thing/target/debug/usm-host: /home/floter/code/usb_transfer\ thing/apps/usm-host/src/main.rs /home/floter/code/usb_transfer\ thing/apps/usm-host/src/portal.rs /home/floter/code/usb_transfer\ thing/crates/usm-protocol/src/lib.rs
