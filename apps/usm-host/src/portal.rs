@@ -79,11 +79,7 @@ fn run(tx: &Sender<Result<PortalStream, String>>, cursor: bool) -> Result<()> {
             .await?;
         let raw = fd.as_raw_fd();
 
-        tx.send(Ok(PortalStream {
-            fd: raw,
-            node_id,
-        }))
-        .ok();
+        tx.send(Ok(PortalStream { fd: raw, node_id })).ok();
 
         // Keep `fd`, `session` and `proxy` alive for the process lifetime.
         std::mem::forget(fd);

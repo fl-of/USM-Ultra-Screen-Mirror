@@ -23,7 +23,10 @@ fn big_socket() -> UdpSocket {
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 11
     }
     fn below(&mut self, n: u64) -> u64 {
@@ -32,7 +35,9 @@ impl Rng {
 }
 
 fn frame_bytes(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
 }
 
 #[test]
@@ -40,7 +45,8 @@ fn lossy_loopback_delivers_the_intact_frames() {
     let tx = big_socket();
     let rx = big_socket();
     let peer = rx.local_addr().unwrap();
-    rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
 
     let mut rng = Rng(0x1234_5678);
     let mut packetizer = Packetizer::new(400);
@@ -92,7 +98,8 @@ fn lossy_loopback_delivers_the_intact_frames() {
                 if reassembler.push(&buf[..n]) == PushResult::Complete {
                     complete += 1;
                     let meta = reassembler.meta().unwrap();
-                    let expected = frame_bytes(1500 + (meta.frame_id as usize % 700), meta.frame_id as u8);
+                    let expected =
+                        frame_bytes(1500 + (meta.frame_id as usize % 700), meta.frame_id as u8);
                     assert_eq!(reassembler.frame(), &expected[..], "payload mismatch");
                     assert_eq!(meta.keyframe, meta.frame_id % 30 == 0);
                     reassembler.recycle();
@@ -111,7 +118,10 @@ fn lossy_loopback_delivers_the_intact_frames() {
         reassembler.stats.frames_dropped,
         reassembler.stats.late_packets
     );
-    assert!(reassembler.stats.duplicate_packets > 0, "duplicates were not detected");
+    assert!(
+        reassembler.stats.duplicate_packets > 0,
+        "duplicates were not detected"
+    );
     println!(
         "sent {sent_packets} packets ({dropped_packets} dropped), received {received}, \
          complete {complete}, dropped frames {}, duplicates {}",

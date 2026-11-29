@@ -18,8 +18,8 @@ are still to be filled in by the Phase 2 probe on the Chromebook.
 | Sender CPU | < 25% of one core | 22.6% of one core including test-pattern generation | ✅ |
 | Capture rate | 60 fps | **32 fps** (portal + compositor limit) | ❌ see §4 |
 | Video bitrate | 8 Mbit/s | 7.94–8.07 Mbit/s | ✅ |
-| Receiver decode | hardware | `v4l2slh264dec` / MT8189 | ⏳ Phase 2 |
-| Receiver display | zero copy if possible | MM21 sink undecided | ⏳ Phase 2 |
+| Receiver decode | hardware | `v4l2slh264dec` / MT8189, no software fallback | ✅ confirmed |
+| Receiver display | zero copy if possible | `videoconvert ! waylandsink`; direct DMA-BUF refused by `waylandsink` | ✅ see §7 |
 | Receive path (software decoder) | lossless | 60.1 fps pushed → 60.1 fps decoded | ✅ |
 | Packet loss handling | drop + resync | incomplete frames dropped, extra IDRs requested and produced | ✅ |
 | Glass-to-glass | < 50 ms | not yet measurable (needs both machines) | ⏳ Phase 5 |
@@ -217,6 +217,82 @@ Two complementary methods:
 Method 1 is the acceptance test; method 2 is the diagnostic. The in-band
 measurement is implemented: the receiver prints
 `transport X ms (min Y, max Z)` in its statistics line.
+
+---
+
+## 6a. Receiver: the display path (Phase 2 results)
+
+Measured on the ASUS Chromebook CM1406 (MT8189).
+
+### Decoder
+
+| Metric | Result |
+|---|---|
+| Decoder | `/dev/video5`, `mtk-vcodec-dec`, driven by `v4l2slh264dec` |
+| Software fallback | none — no `avdec_h264` / `openh264dec` in the pipeline |
+| Decode speed | a 1366×768@60 stream (600 frames) decoded in **1.11 s** ≈ 9× real time |
+| Output format | `NV12_16L32S` |
+| Layout | **linear NV12**, luma stride 1376 (`round_up(1366, 16)`), height padded to 32 rows, 1 585 152 bytes per frame |
+| Memory | DMA-BUF |
+
+`NV12_16L32S` is *not* tiled. The `16L32S` suffix is the MediaTek alignment
+convention (16-byte horizontal, 32-row vertical), and GStreamer 1.28 knows the
+format natively, so `videoconvert` can repack it without any custom code.
+
+### Why the zero-copy path is not available as it stands
+
+`waylandsink` advertises DMA-BUF input **only** as
+
+```
+video/x-raw(memory:DMABuf), format=DMA_DRM
+```
+
+`DMA_DRM` is a placeholder: the real DRM format and the plane modifier ride
+along with the buffer. The decoder emits `NV12_16L32S`, which is neither
+`DMA_DRM` nor one of the plain formats the sink accepts, so the hand-off is
+refused with *Unsupported pixel format*. This is a **caps-level** mismatch,
+not a tiling problem.
+
+### Conversion cost
+
+Measured on the Lenovo (2 cores, A9-9420) with `videotestsrc !
+NV12_16L32S ! videoconvert ! fakesink sync=true` at 60 fps, CPU read from
+`/proc/<pid>/stat`:
+
+| Stage | CPU (one core) |
+|---|---|
+| Full `NV12_16L32S → NV12` repack at 1366×768@60 | **1.2 %** |
+| Whole receive chain, software decoder, 60 fps | 19.8 % |
+
+The repack is a stride-and-copy of a linear format — 1.5 MB per frame, about
+90 MB/s — not a colour-space conversion. `tools/usm-display-probe.sh` repeats
+both measurements on the Chromebook and adds the display stage.
+
+### GPU paths
+
+| Path | Status |
+|---|---|
+| Zink (OpenGL on Vulkan) | **blocked** — `VK_ERROR_INCOMPATIBLE_DRIVER`, no Vulkan ICD |
+| Panfrost (native GLES on Mali-G57) | unknown — `panfrost_dri.so` was not confirmed present |
+| V4L2 M2M / MDP converter | **unavailable** — no such device on this kernel |
+
+Vulkan is *not* required for a GL path: Panfrost provides OpenGL ES
+directly. The next check is therefore `ls /usr/lib/dri/panfrost_dri.so` and
+`MESA_LOADER_DRIVER_OVERRIDE=panfrost glxinfo -B`, not installing Vulkan.
+
+### Chosen architecture
+
+```
+appsrc → h264parse → v4l2slh264dec → videoconvert → waylandsink
+```
+
+`usm-client --sink convert`. The zero-copy variant stays a documented
+optimisation for phase 6: it would need a caps-relabelling element that
+attaches `DRM_FORMAT_NV12` plus a modifier, a compositor that advertises NV12
+in `zwp_linux_dmabuf_v1`, and a stride the compositor agrees with. All three
+are unverified, so they are measured, not assumed.
+
+---
 
 
 ---

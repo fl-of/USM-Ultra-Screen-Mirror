@@ -74,6 +74,9 @@ docs/
   phase1-feasibility.md    historical: the abandoned USB-C study
 tools/
   usm-recv-probe.sh        Phase 2 receiver probe (run on the Chromebook)
+  usm-display-probe.sh     Phase 3 display-path measurement (Chromebook)
+  usm-loopback-test.sh     receiver self-test on one machine
+  usm-e2e-test.sh          Lenovo -> Wi-Fi -> Chromebook end-to-end test
   test-probe-generation.sh regression test for the probe's stream generation
   usm-sink.py              tiny UDP sink used to verify the sender
 ```
@@ -235,21 +238,53 @@ has to send one more `HELLO`.
 
 `appsrc` (live, leaky, 8 MiB) → `h264parse` → `v4l2slh264dec`, which drives
 the MT8189 `mtk-vcodec-dec` stateless decoder in `/dev/video5`. The decoder
-expects parsed H.264 slices (`S264`) and produces MM21 DMA-BUF frames.
+expects parsed H.264 slices (`S264`) and produces DMA-BUF frames.
 
-### 5.2 Display — the open decision
+**Measured on the Chromebook:** hardware decode works and no software decoder
+appears in the pipeline. The decoder's output format is `NV12_16L32S`.
 
-MM21 is an opaque tiled format. Four candidate sinks, in order of
-preference:
+`NV12_16L32S` is *not* a tiled format. It is plain NV12 with the stride
+padded: for 1366 pixels the luma stride is 1376 (`round_up(1366, 16)`) and
+the height is padded to a multiple of 32 rows, so one frame occupies
+1376 × 768 × 1.5 = 1 585 152 bytes. GStreamer knows this format natively
+(`videoconvert` lists it), so no custom colour-space handling is needed.
 
-1. `waylandsink` with DMA-BUF passthrough — zero copy, requires the
-   compositor to advertise a MediaTek modifier and the GL driver to sample it.
-2. `videoconvert ! waylandsink` — GStreamer detiles MM21 on the CPU. Always
-   works, costs one copy per frame.
-3. A GL detile shader — the optimisation if 1 fails and 2 is too expensive.
+### 5.2 Display — decided by the Phase 2 probe
 
-`--sink auto` (the default) tries 1 and falls back to 2 if the pipeline
-reports a negotiation error. `--sink direct|convert|gl` forces a path.
+`waylandsink` accepts DMA-BUF memory **only** in the `DMA_DRM` form, where a
+DRM format and a plane modifier travel with the buffer. The decoder emits
+`NV12_16L32S`, which is neither `DMA_DRM` nor one of the plain formats the
+sink accepts, so the zero-copy hand-off is rejected with *Unsupported pixel
+format*.
+
+The candidate paths, in order of preference:
+
+1. **`videoconvert ! waylandsink` — chosen.** Works on the Chromebook. The
+   conversion is a repack of a linear format (1.5 MB per frame), not a
+   colour-space conversion, and it is cheap: measured at **1.2 % of one
+   core** on the Lenovo for the full 1366×768@60 repack. `tools/usm-display-probe.sh`
+   measures the same thing on the Chromebook.
+2. **DMA-BUF passthrough — not available as it stands.** It would need a
+   small element that re-labels the caps to `DMA_DRM` and attaches the
+   right DRM format/modifier, *and* a compositor that advertises NV12 in
+   `zwp_linux_dmabuf_v1`, *and* a stride the compositor agrees with. All
+   three are unverified, so this is a later optimisation, not the shipping
+   path.
+3. **A GL shader — blocked.** The Chromebook's GL stack resolves to Zink,
+   which needs a Vulkan driver that is not installed
+   (`VK_ERROR_INCOMPATIBLE_DRIVER`). Native OpenGL ES would come from
+   Panfrost, which does not appear to be installed either. Vulkan is *not*
+   required for a GL path — Panfrost provides GLES directly — so the next
+   step is to check for `panfrost_dri.so` and `MESA_LOADER_DRIVER_OVERRIDE`,
+   not to install Vulkan.
+4. **A V4L2 M2M converter — unavailable.** No MDP/M2M device is listed on
+   this kernel, and `v4l2convert` is not installed.
+
+`--sink auto` (the default) tries the direct path and falls back to the
+convert path if the pipeline reports an error. `--sink direct|convert|gl`
+forces a path. On the Chromebook, use **`--sink convert`** explicitly: the
+direct path is known to fail, so trying it first only delays the first
+frame and prints an error.
 
 Two more modes exist for testing without a display:
 
@@ -259,8 +294,11 @@ Two more modes exist for testing without a display:
   receive path (protocol, reassembly, parsing, decoding) on a machine
   without the MT8189.
 
-**Phase 2 decides the display path.** `tools/usm-recv-probe.sh` measures all
-of them on the actual Chromebook.
+`tools/usm-display-probe.sh` measures the cost of each path on the
+Chromebook, `tools/usm-loopback-test.sh` proves the receive chain works
+end to end on one machine, and `tools/usm-e2e-test.sh` runs the real
+Lenovo → Wi-Fi → Chromebook test and reports the CPU the receive chain
+uses.
 
 The probe's test stream is generated deterministically: every attempt writes
 to its own unique temporary file and the result is published with an atomic

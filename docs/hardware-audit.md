@@ -304,7 +304,7 @@ target to measure, not a promise.
 
 ---
 
-## 6. Phase 2 gate (receiver)
+## 6. Phase 2 gate (receiver) — RESULT: PASSED
 
 Run `tools/usm-recv-probe.sh` on the Chromebook. It answers, in order:
 
@@ -321,6 +321,41 @@ format, with FFmpeg's `libx264`. Each attempt writes to a unique temporary
 file that is moved into place atomically, so the generation is repeatable and
 never depends on the state left by the previous run.
 
+### What the probe found
+
+| Question | Answer |
+|---|---|
+| Hardware H.264 decode on `/dev/video5` | **Yes** — `v4l2slh264dec`, no software decoder in the pipeline |
+| Decode speed | 1366×768@60 stream decoded in **1.11 s** (≈9× real time) |
+| Decoder output format | **`NV12_16L32S`** — linear NV12, stride padded to a multiple of 16 (1376 for 1366), height padded to 32 rows |
+| Is it tiled? | **No.** One frame is 1376 × 768 × 1.5 = 1 585 152 bytes of plain NV12 |
+| DMA-BUF straight into `waylandsink` | **Fails** — *Unsupported pixel format* |
+| `v4l2slh264dec ! videoconvert ! waylandsink` | **Works** |
+| GL upload path | **Fails** — Zink needs Vulkan, `VK_ERROR_INCOMPATIBLE_DRIVER` |
+| V4L2 M2M / MDP converter | **None** listed; `v4l2convert` not installed |
+
+### Why the direct path fails
+
+`waylandsink` advertises DMA-BUF input **only** as
+
+```
+video/x-raw(memory:DMABuf), format=DMA_DRM
+```
+
+`DMA_DRM` is a placeholder format: the real DRM format and the plane
+modifier travel with the buffer. The decoder emits `NV12_16L32S`, which is
+neither `DMA_DRM` nor one of the plain formats the sink accepts, so the
+hand-off is refused. This is a **caps-level** mismatch, not a tiled-format
+problem — which is why `videoconvert` can bridge it with a cheap repack.
+
+### What follows from it
+
+`videoconvert` is a repack of a linear format, not a colour-space
+conversion: one 1.5 MB copy per frame. Measured on the Lenovo, the full
+1366×768@60 `NV12_16L32S → NV12` repack costs **1.2 % of one core**.
+`tools/usm-display-probe.sh` repeats the measurement on the Chromebook and
+also reports the cost of the complete decode + convert + display chain.
+
 Acceptance for Phase 2:
 
 - Hardware decode confirmed (no `avdec_h264`/`openh264dec` in the pipeline).
@@ -328,7 +363,9 @@ Acceptance for Phase 2:
 - A display path that holds 60 fps with acceptable CPU.
 - The chosen sink recorded in `docs/architecture.md`.
 
-Only then does the receiver code get written against a known sink.
+All four are met. The chosen sink is **`videoconvert ! waylandsink`**
+(`usm-client --sink convert`).
+
 
 ---
 

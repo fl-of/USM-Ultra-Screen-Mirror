@@ -22,10 +22,10 @@ Wayland ◄─ waylandsink ◄─ v4l2slh264dec ◄─ h264parse ◄─ appsrc �
 | Phase | State |
 |---|---|
 | 1 — hardware audit | ✅ done — [docs/hardware-audit.md](docs/hardware-audit.md) |
-| 2 — receiver decode test | ⏳ **waiting for the Chromebook** — [tools/usm-recv-probe.sh](tools/usm-recv-probe.sh) |
+| 2 — receiver decode test | ✅ **passed** on the Chromebook — hardware decode confirmed |
 | 3 — sender capture + encode | ✅ implemented and measured on the Lenovo |
 | 4 — network transport | ✅ implemented, protocol unit-tested over lossy UDP |
-| 5 — full mirroring | ⏳ blocked on phase 2 (the MM21 display path is undecided) |
+| 5 — full mirroring | 🔄 in progress — end-to-end test script ready, needs both machines |
 | 6 — optimisation | planned: capture rate, detile shader, latency measurement |
 | 7 — usability | planned: config file, auto-reconnect, fullscreen toggle |
 
@@ -42,8 +42,15 @@ Wayland ◄─ waylandsink ◄─ v4l2slh264dec ◄─ h264parse ◄─ appsrc �
 - Packet loss is handled as designed: incomplete frames are dropped, the gap
   is detected, a keyframe is requested and the sender answers with an extra
   IDR.
-- The Chromebook's decoder is present but its output format (MM21) has no
-  confirmed display path yet. That is exactly what phase 2 measures.
+- **The Chromebook decodes H.264 in hardware** through `/dev/video5`
+  (`v4l2slh264dec`), with no software decoder in the pipeline. Its output
+  format is `NV12_16L32S` — plain NV12 with a padded stride, *not* a tiled
+  format.
+- **The display path is `v4l2slh264dec ! videoconvert ! waylandsink`.** The
+  zero-copy hand-off is refused because `waylandsink` only accepts DMA-BUF as
+  `DMA_DRM`; the conversion is a 1.5 MB repack per frame, measured at 1.2 %
+  of one core on the Lenovo.
+
 
 ### Known limitation
 
@@ -108,42 +115,42 @@ Useful flags:
 | `--bitrate <kbit/s>` | host | encoder bitrate (default 8000) |
 | `--gop <frames>` | host | keyframe interval (default 60) |
 | `--width/--height` | host | force a capture size (scaled on the GPU) |
-| `--sink auto\|direct\|convert\|gl\|software\|fake` | client | display path (default `auto`) |
+| `--sink auto\|direct\|convert\|gl\|software\|fake` | client | display path (default `auto`; use `convert` on the Chromebook) |
 | `--fullscreen <bool>` | client | fullscreen window (default true) |
 | `--decoder-device` | client | e.g. `/dev/video5` |
 | `--keyframe-interval-ms <ms>` | client | minimum gap between keyframe requests (default 250) |
 | `--test-source` | host | encode a test pattern instead of the desktop |
+| `--source-file <file>` | host | send a pre-encoded H.264 file (no portal, no encoder) |
 | `--capture-only` | host | measure the capture rate alone |
 | `--dry-run` | client | reassemble and measure, no decoder |
 
 ---
 
-## Next step (phase 2)
+## Next step (phase 5 — the real end-to-end test)
 
-Copy the tree to the Chromebook, then run:
+Copy the tree to both machines. On the Chromebook:
 
 ```sh
-./tools/usm-install-client.sh     # packages, permissions, build, install
-./tools/usm-recv-probe.sh         # the phase 2 gate
+./tools/usm-display-probe.sh       # measure the display paths and the CPU cost
+./tools/usm-loopback-test.sh       # prove the receive chain works on one machine
+./tools/usm-e2e-test.sh receiver <lenovo-ip> convert
 ```
 
-The probe answers the questions that decide the receiver architecture:
+On the Lenovo, once the receiver is running:
 
-1. Does `/dev/video5` decode H.264 in hardware with `v4l2slh264dec`?
-2. Does `waylandsink` accept the decoded DMA-BUF directly?
-3. If not, what does the software (`videoconvert`) path cost?
-4. Is there a V4L2 M2M converter (MDP) on this kernel?
+```sh
+./tools/usm-e2e-test.sh sender <chromebook-ip> --test-source
+```
 
-Send the output back (`$TMPDIR/usm-probe/summary.txt` and the log files)
-and the receiver is finished.
+Use `--test-source` first (no portal dialog to approve). Drop it to mirror
+the real desktop — then a human has to approve the XDG portal dialog.
 
-The probe exits non-zero if any check failed, so it can be used as a gate in
-a script. Useful options:
-
-| Option | Effect |
-|---|---|
-| `--no-display` | skip the display paths, decode only |
-| `--gen-only` | only produce the test stream, then stop |
+`tools/usm-display-probe.sh` answers the remaining display questions with
+measurements rather than guesses: how much CPU `videoconvert` costs, where
+the pixels travel, whether the compositor accepts NV12 DMA-BUF, whether
+Panfrost (native GLES on Mali, no Vulkan needed) is installed, and what the
+DRM plane modifiers are. Its results decide whether the software conversion
+is good enough or a zero-copy path is worth building.
 
 Two other things need a human on this side:
 
@@ -171,9 +178,11 @@ cargo test                    # protocol unit tests + lossy UDP loopback test
 cargo build --release
 
 ./tools/test-probe-generation.sh   # regression test for the probe's stream generation
+./tools/usm-loopback-test.sh       # receive chain over the loopback interface
 python3 tools/usm-sink.py 47801 10      # watch the sender's datagrams arrive
 python3 tools/usm-lossy-proxy.py        # insert loss/reordering in front of a client
 usm-host --test-source                  # no portal dialog needed
 usm-host --capture-only                 # capture rate only
+usm-host --source-file stream.h264      # send a pre-encoded file, no encoder needed
 usm-client --sink software              # decode without a display
 ```

@@ -149,13 +149,22 @@ fn main() -> Result<()> {
     };
     let appsink = parts.sink.clone();
     let encoder = parts.encoder.clone();
+    // The capture counters only make sense for a real capture pipeline.
     let captured = parts.post.as_ref().and_then(|p| attach_counter(p, "sink"));
-    let raw_frames = attach_counter(&parts.src, "src");
+    let raw_frames = if parts.post.is_some() {
+        attach_counter(&parts.src, "src")
+    } else {
+        None
+    };
 
     eprintln!(
         "usm-host: streaming {}x{} @ {} kbit/s, GOP {}",
-        args.width.map(|v| v.to_string()).unwrap_or_else(|| "native".into()),
-        args.height.map(|v| v.to_string()).unwrap_or_else(|| "native".into()),
+        args.width
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "native".into()),
+        args.height
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "native".into()),
         args.bitrate,
         args.gop
     );
@@ -202,9 +211,7 @@ fn main() -> Result<()> {
                 frames,
                 bytes,
             );
-            if peer.lock().unwrap().is_none()
-                && wait_started.elapsed() > Duration::from_secs(120)
-            {
+            if peer.lock().unwrap().is_none() && wait_started.elapsed() > Duration::from_secs(120) {
                 return Err(anyhow!(
                     "no receiver announced itself within 120 s (control port {})",
                     args.control_port
@@ -217,11 +224,16 @@ fn main() -> Result<()> {
         };
         if !caps_printed {
             if let Some(caps) = parts
-                .post
-                .static_pad("sink")
+                .caps_element
+                .static_pad(parts.caps_pad)
                 .and_then(|pad| pad.current_caps().map(|c| c.to_owned()))
             {
-                eprintln!("usm-host: capture is {caps}");
+                let what = if parts.post.is_some() {
+                    "capture"
+                } else {
+                    "stream"
+                };
+                eprintln!("usm-host: {what} is {caps}");
             }
             caps_printed = true;
         }
@@ -468,16 +480,15 @@ struct Pipeline {
     caps_pad: &'static str,
 }
 
-fn build_pipeline(
-    stream: Option<&PortalStream>,
-    args: &Args,
-    dmabuf: bool,
-) -> Result<Pipeline> {
+fn build_pipeline(stream: Option<&PortalStream>, args: &Args, dmabuf: bool) -> Result<Pipeline> {
     let pipeline = gst::Pipeline::new();
 
+    // A file replay must be complete, so the queue never drops a buffer.
+    // A live capture wants the newest frame, so it drops instead of lagging.
+    let file_mode = args.source_file.is_some();
     let sink = gst_app::AppSink::builder()
-        .max_buffers(2)
-        .drop(true)
+        .max_buffers(if file_mode { 8 } else { 2 })
+        .drop(!file_mode)
         .sync(false)
         .enable_last_sample(false)
         .build();
@@ -493,11 +504,23 @@ fn build_pipeline(
             .property("location", path.to_string_lossy().into_owned())
             .build()?;
         let parse = gst::ElementFactory::make("h264parse").build()?;
+        // The receiver's appsrc expects Annex-B access units. Without this
+        // filter h264parse is free to negotiate `avc` (length prefixed),
+        // which the receiver cannot parse.
+        let format = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build(),
+            )
+            .build()?;
         let pace = gst::ElementFactory::make("identity")
             .property("sync", true)
             .build()?;
 
-        let elements = vec![src.clone(), parse.clone(), pace, sink_el];
+        let elements = vec![src.clone(), parse.clone(), format, pace, sink_el];
         for element in &elements {
             pipeline.add(element)?;
         }
@@ -572,10 +595,7 @@ fn build_pipeline(
     } else if dmabuf {
         elements.push(
             gst::ElementFactory::make("capsfilter")
-                .property(
-                    "caps",
-                    gst::Caps::from_str("video/x-raw(memory:DMABuf)")?,
-                )
+                .property("caps", gst::Caps::from_str("video/x-raw(memory:DMABuf)")?)
                 .build()?,
         );
     } else {
@@ -599,7 +619,7 @@ fn build_pipeline(
         pipeline,
         sink,
         encoder: Some(encoder),
-        post: Some(post),
+        post: Some(post.clone()),
         src,
         caps_element: post,
         caps_pad: "sink",
@@ -608,12 +628,17 @@ fn build_pipeline(
 
 fn start_and_check(pipeline: &gst::Pipeline) -> Result<()> {
     pipeline.set_state(gst::State::Playing)?;
-    let bus = pipeline.bus().ok_or_else(|| anyhow!("pipeline has no bus"))?;
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| anyhow!("pipeline has no bus"))?;
 
     // Give the pipeline a moment to fail. `timed_pop_filtered` blocks until
     // an error arrives or the timeout expires.
     let timeout = gst::ClockTime::from_mseconds(1500);
-    match bus.timed_pop_filtered(Some(timeout), &[gst::MessageType::Error, gst::MessageType::Eos]) {
+    match bus.timed_pop_filtered(
+        Some(timeout),
+        &[gst::MessageType::Error, gst::MessageType::Eos],
+    ) {
         None => Ok(()),
         Some(msg) => {
             if let gst::MessageView::Error(err) = msg.view() {

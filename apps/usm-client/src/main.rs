@@ -248,10 +248,7 @@ fn main() -> Result<()> {
         args.control_port,
         Arc::clone(&have_video),
     );
-    spawn_control(
-        Arc::clone(&control),
-        Arc::clone(&host_addr),
-    );
+    spawn_control(Arc::clone(&control), Arc::clone(&host_addr));
 
     let mut receiver = if args.dry_run {
         None
@@ -445,7 +442,8 @@ fn parse_host(text: &str) -> Result<SocketAddr, String> {
     Ok(SocketAddr::new(ip, CONTROL_PORT))
 }
 
-fn require_element(name: &str, hint: &str) -> Result<()> {    if gst::ElementFactory::find(name).is_some() {
+fn require_element(name: &str, hint: &str) -> Result<()> {
+    if gst::ElementFactory::find(name).is_some() {
         Ok(())
     } else {
         Err(anyhow!("GStreamer element '{name}' not found — {hint}"))
@@ -476,14 +474,11 @@ fn spawn_hello(
     std::thread::Builder::new()
         .name("usm-hello".into())
         .spawn(move || {
-            let target = host.unwrap_or_else(|| {
-                SocketAddr::from((Ipv4Addr::BROADCAST, control_port))
-            });
+            let target =
+                host.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::BROADCAST, control_port)));
             let packet = Header::control(Kind::Hello, 0).encode();
             loop {
-                if !have_video.load(Ordering::Relaxed)
-                    && socket.send_to(&packet, target).is_err()
-                {
+                if !have_video.load(Ordering::Relaxed) && socket.send_to(&packet, target).is_err() {
                     eprintln!("usm-client: could not send HELLO to {target}: no route?");
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -512,7 +507,8 @@ fn spawn_control(socket: Arc<UdpSocket>, host_addr: Arc<Mutex<Option<SocketAddr>
                         eprintln!("usm-client: sender at {from} acknowledged HELLO");
                     }
                     *slot = Some(from);
-                }            }
+                }
+            }
         })
         .ok();
 }
@@ -532,12 +528,7 @@ fn unix_us() -> u64 {
 
 /// Push one complete frame into the decoder. Failures are reported but do not
 /// stop the receiver: the next frame may well succeed.
-fn push_frame(
-    appsrc: &gst_app::AppSrc,
-    data: &[u8],
-    discont: bool,
-    elapsed: Duration,
-) {
+fn push_frame(appsrc: &gst_app::AppSrc, data: &[u8], discont: bool, elapsed: Duration) {
     let Ok(mut buffer) = gst::Buffer::with_size(data.len()) else {
         return;
     };
@@ -555,7 +546,7 @@ fn push_frame(
             return;
         };
         buf.set_pts(Some(gst::ClockTime::from_useconds(
-            elapsed.as_micros() as u64,
+            elapsed.as_micros() as u64
         )));
         if discont {
             buf.set_flags(gst::BufferFlags::DISCONT);

@@ -241,7 +241,7 @@ if have v4l2-ctl; then
   if [ "$M2M" -gt 0 ]; then
     pass "possible M2M/MDP converter device found — see list above"
   else
-    warn "no M2M/MDP converter device listed; MM21 must be converted in software or by the GPU"
+    warn "no M2M/MDP converter device listed; the decoder's output format must be converted in software or by the GPU"
   fi
 fi
 
@@ -344,13 +344,26 @@ if [ "$DISPLAY_TESTS" -eq 1 ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -s "$SRC" ];
 fi
 
 # If the receiver binary is already installed, exercise the real pipeline.
+#
+# NOTE: this starts a receiver with no sender, so 0 fps here is the expected
+# result — it proves the client starts, not that the network works. The
+# timeout kills the client, so exit code 124 (timeout) means "ran for the
+# whole window without crashing", not "failed". Use tools/usm-loopback-test.sh
+# for a receiver test that actually carries a stream.
 if command -v usm-client >/dev/null 2>&1; then
-  head1 "usm-client hardware decode (no display)"
+  head1 "usm-client startup (no sender — 0 fps is expected)"
   ELAPSED=$(run_timed usmclient 8 usm-client --sink fake --listen 127.0.0.1:47899)
-  if [ $? -eq 0 ]; then
-    pass "usm-client --sink fake started cleanly (${ELAPSED}s)"
+  RC=$?
+  if [ "$RC" -eq 0 ] || [ "$RC" -eq 124 ]; then
+    if grep -q "listening for video" "$OUT/usmclient.log"; then
+      pass "usm-client --sink fake started cleanly and ran for ${ELAPSED}s"
+    else
+      warn "usm-client started but did not report its listening address"
+    fi
+    info "0 fps in this stage is expected: the probe starts a receiver with no sender"
+    info "run tools/usm-loopback-test.sh for a receiver test that carries a stream"
   else
-    warn "usm-client --sink fake failed — see $OUT/usmclient.log"
+    fail "usm-client --sink fake failed (rc=$RC) — see $OUT/usmclient.log"
     tail -10 "$OUT/usmclient.log" | tee -a "$SUMMARY"
   fi
 fi
