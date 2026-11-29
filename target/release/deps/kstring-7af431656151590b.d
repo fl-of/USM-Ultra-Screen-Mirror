@@ -1,0 +1,12 @@
+/home/floter/code/usb_transfer thing/target/release/deps/kstring-7af431656151590b.d: /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/lib.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/stack.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_cow.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_ref.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/backend.rs
+
+/home/floter/code/usb_transfer thing/target/release/deps/libkstring-7af431656151590b.rlib: /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/lib.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/stack.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_cow.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_ref.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/backend.rs
+
+/home/floter/code/usb_transfer thing/target/release/deps/libkstring-7af431656151590b.rmeta: /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/lib.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/stack.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_cow.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_ref.rs /home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/backend.rs
+
+/home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/lib.rs:
+/home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/stack.rs:
+/home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string.rs:
+/home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_cow.rs:
+/home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/string_ref.rs:
+/home/floter/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kstring-2.0.5/src/backend.rs:

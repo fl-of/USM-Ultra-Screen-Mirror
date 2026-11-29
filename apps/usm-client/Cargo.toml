@@ -1,0 +1,17 @@
+[package]
+name = "usm-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "USM receiver: UDP reassembly, MT8189 hardware decode, Wayland display"
+
+[dependencies]
+usm-protocol.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+gstreamer = { version = "0.25", features = ["v1_20"] }
+gstreamer-app = { version = "0.25", features = ["v1_20"] }
+
+socket2 = "0.6"

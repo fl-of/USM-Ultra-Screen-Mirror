@@ -1,0 +1,20 @@
+[package]
+name = "usm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "USM sender: PipeWire capture, VA-API H.264 encode, UDP transmit"
+
+[dependencies]
+usm-protocol.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+gstreamer = { version = "0.25", features = ["v1_20"] }
+gstreamer-app = { version = "0.25", features = ["v1_20"] }
+gstreamer-video = { version = "0.25", features = ["v1_20"] }
+
+ashpd = { version = "0.14", features = ["screencast"] }
+tokio = { version = "1", features = ["rt", "time"] }
+socket2 = "0.6"
