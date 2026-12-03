@@ -327,8 +327,9 @@ never depends on the state left by the previous run.
 |---|---|
 | Hardware H.264 decode on `/dev/video5` | **Yes** — `v4l2slh264dec`, no software decoder in the pipeline |
 | Decode speed | 1366×768@60 stream decoded in **1.11 s** (≈9× real time) |
-| Decoder output format | **`NV12_16L32S`** — linear NV12, stride padded to a multiple of 16 (1376 for 1366), height padded to 32 rows |
-| Is it tiled? | **No.** One frame is 1376 × 768 × 1.5 = 1 585 152 bytes of plain NV12 |
+| Decoder output format | **`NV12_16L32S`** — MediaTek tiled MM21: 16×32 luma tiles, 16×16 chroma tiles, tile-major |
+| Is it tiled? | **Yes.** The driver pads the coded size to 64 pixels, so 1366×768 is stored as 1408×768 (1 622 016 bytes) |
+| Decoder `GstVideoMeta` | **Wrong on current drivers** — reports the 64×64 capture placeholder; `usm-client` repairs it on the src pad |
 | DMA-BUF straight into `waylandsink` | **Fails** — *Unsupported pixel format* |
 | `v4l2slh264dec ! videoconvert ! waylandsink` | **Works** |
 | GL upload path | **Fails** — Zink needs Vulkan, `VK_ERROR_INCOMPATIBLE_DRIVER` |
@@ -345,14 +346,51 @@ video/x-raw(memory:DMABuf), format=DMA_DRM
 `DMA_DRM` is a placeholder format: the real DRM format and the plane
 modifier travel with the buffer. The decoder emits `NV12_16L32S`, which is
 neither `DMA_DRM` nor one of the plain formats the sink accepts, so the
-hand-off is refused. This is a **caps-level** mismatch, not a tiled-format
-problem — which is why `videoconvert` can bridge it with a cheap repack.
+hand-off is refused. This is a **caps-level** mismatch, not a tiling problem —
+which is why `videoconvert` can bridge it with its tiled-to-linear repack.
+
+### The stale metadata bug
+
+The MT8189 stateless decoder negotiates its capture format before it knows the
+picture size. `VIDIOC_G_FMT` therefore returns the driver placeholder (64×64)
+and GStreamer stores that in every decoded buffer's `GstVideoMeta`, while the
+caps carry 1366×768 from the SPS. Mapping the buffer then fails:
+
+```
+GStreamer-Video-CRITICAL: gst_video_frame_map_id: assertion
+    'info->width <= meta->width' failed
+```
+
+`videoconvert` still forwards the buffer, so the receiver reports 60 fps and
+0 dropped frames while the window stays black. `usm-client` fixes this on the
+decoder's src pad: when the output is `NV12_16L32S`, it rebuilds the metadata
+from the 64-aligned caps layout (visible 1366×768, driver strides `1572952`
+and offsets `[0, 1081344]`, frame size 1 622 016 bytes) before any downstream
+element maps it. It also counts decoded/converted/displayed frames and samples
+the luma plane before and after the converter.
+
+On the Chromebook, verify with:
+
+```sh
+# per-stage counters, meta repairs and a luma sample every 2 s
+./target/release/usm-client --sink convert --stats-interval 2
+
+# the metadata before/after the repair, on the decoder's pad
+GST_DEBUG=v4l2*:5 ./target/release/usm-client --sink convert 2>&1 | \
+  grep -E "gst_video_frame_map_id|decoder output|metadata:|repaired"
+```
+
+A healthy run prints `repaired decoder metadata: was 64x64, now 1366x768`,
+then `60.0 decoded, 60.0 converted, 60.0 displayed` and a non-zero luma mean.
+If it still says `meta repairs 0` and the window is black, capture the actual
+caps and buffer size with the probe tools (`tools/usm-display-probe.sh`,
+`tools/usm-recv-probe.sh`) before changing the pipeline.
 
 ### What follows from it
 
-`videoconvert` is a repack of a linear format, not a colour-space
-conversion: one 1.5 MB copy per frame. Measured on the Lenovo, the full
-1366×768@60 `NV12_16L32S → NV12` repack costs **1.2 % of one core**.
+`videoconvert` is a tile-aware repack, not a colour-space conversion: one
+1.5–1.6 MB copy per frame. Measured on the Lenovo, the full 1366×768@60
+`NV12_16L32S → NV12` repack costs **1.2 % of one core**.
 `tools/usm-display-probe.sh` repeats the measurement on the Chromebook and
 also reports the cost of the complete decode + convert + display chain.
 

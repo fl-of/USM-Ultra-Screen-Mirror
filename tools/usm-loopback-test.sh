@@ -103,22 +103,46 @@ grep "usm-client:" "$OUT/client.log" | tail -8
 
 LAST=$(grep "fps pushed" "$OUT/client.log" | tail -1)
 PUSHED=$(echo "$LAST" | sed -nE 's/.*: ([0-9.]+) fps pushed.*/\1/p')
-RENDERED=$(echo "$LAST" | sed -nE 's/.*fps pushed, ([0-9.]+) fps rendered.*/\1/p')
+DECODED=$(echo "$LAST" | sed -nE 's/.*fps pushed, ([0-9.]+) decoded.*/\1/p')
+CONVERTED=$(echo "$LAST" | sed -nE 's/.* decoded, ([0-9.]+) converted.*/\1/p')
+DISPLAYED=$(echo "$LAST" | sed -nE 's/.* ([0-9.]+) displayed.*/\1/p')
 LOST=$(echo "$LAST" | sed -nE 's/.*lost-frames ([0-9]+).*/\1/p')
 
 if [ -z "$LAST" ]; then
   fail "the receiver never printed a statistics line"
   tail -20 "$OUT/client.log"
 elif awk -v p="${PUSHED:-0}" 'BEGIN{exit !(p > 1)}'; then
-  pass "the receiver received the stream (${PUSHED} fps pushed, ${RENDERED:-0} fps rendered)"
+  pass "the receiver received the stream (${PUSHED} fps pushed)"
 else
   fail "the receiver received no frames (${PUSHED:-0} fps pushed)"
 fi
 
-if [ -n "${RENDERED:-}" ] && awk -v r="$RENDERED" 'BEGIN{exit !(r > 1)}'; then
-  pass "the decoder rendered frames (${RENDERED} fps)"
+if [ -n "${DECODED:-}" ] && awk -v d="$DECODED" 'BEGIN{exit !(d > 1)}'; then
+  pass "the decoder produced frames (${DECODED} fps decoded)"
+else
+  fail "the decoder produced nothing"
+fi
+
+if [ "$SINK" = "convert" ]; then
+  if [ -n "${CONVERTED:-}" ] && awk -v c="$CONVERTED" 'BEGIN{exit !(c > 1)}'; then
+    pass "videoconvert produced frames (${CONVERTED} fps converted)"
+  else
+    fail "videoconvert produced nothing"
+  fi
+fi
+
+if [ -n "${DISPLAYED:-}" ] && awk -v r="$DISPLAYED" 'BEGIN{exit !(r > 1)}'; then
+  pass "frames reached the sink (${DISPLAYED} fps displayed)"
 else
   fail "the decoder rendered nothing"
+fi
+
+if grep -q "repaired decoder metadata" "$OUT/client.log"; then
+  pass "the decoder metadata was repaired"
+fi
+if grep -q "gst_video_frame_map_id: assertion 'info->width <= meta->width' failed" \
+     "$OUT/client.log"; then
+  fail "the metadata assertion is still firing — the repair did not take effect"
 fi
 
 if [ "${LOST:-1}" = "0" ]; then

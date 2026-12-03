@@ -44,12 +44,17 @@ Wayland ◄─ waylandsink ◄─ v4l2slh264dec ◄─ h264parse ◄─ appsrc �
   IDR.
 - **The Chromebook decodes H.264 in hardware** through `/dev/video5`
   (`v4l2slh264dec`), with no software decoder in the pipeline. Its output
-  format is `NV12_16L32S` — plain NV12 with a padded stride, *not* a tiled
-  format.
+  format is `NV12_16L32S`, MediaTek's tiled MM21 layout (16×32 luma tiles,
+  16×16 chroma tiles, tile-major), *not* a linear format.
+- **The decoder hands out a stale `GstVideoMeta`.** The capture format is
+  negotiated before the driver knows the picture size, so the metadata says
+  64×64 while the caps and the picture are 1366×768. The receiver repairs the
+  metadata on the decoder's src pad before `videoconvert` maps the buffer;
+  without the repair the window stays black at 60 fps.
 - **The display path is `v4l2slh264dec ! videoconvert ! waylandsink`.** The
   zero-copy hand-off is refused because `waylandsink` only accepts DMA-BUF as
-  `DMA_DRM`; the conversion is a 1.5 MB repack per frame, measured at 1.2 %
-  of one core on the Lenovo.
+  `DMA_DRM`; the conversion repacks the tiled frame, measured at 1.2 % of one
+  core on the Lenovo.
 
 
 ### Known limitation
@@ -145,6 +150,46 @@ On the Lenovo, once the receiver is running:
 Use `--test-source` first (no portal dialog to approve). Drop it to mirror
 the real desktop — then a human has to approve the XDG portal dialog.
 
+### What a good run looks like
+
+With the test pattern, the Chromebook must show the SMPTE colour bars and the
+receiver must print, once per run:
+
+```text
+usm-client: repaired decoder metadata: was 64x64, now 1366x768 ...
+usm-client: 60.0 fps pushed, 60.0 decoded, 60.0 converted, 60.0 displayed, ...
+           ..., decoded luma .../255 (min ..., max ...), converted luma ...
+```
+
+`decoded`, `converted` and `displayed` climbing together is the important
+part: it proves that frames are not only decoded but also converted and handed
+to the sink. The `luma` sample proves the picture is not black. Run the
+receiver by hand for the full diagnostics:
+
+```sh
+# On the Chromebook:
+./target/release/usm-client --sink convert --host <lenovo-ip> --stats-interval 2
+
+# On the Lenovo:
+./target/release/usm-host --test-source --peer <chromebook-ip>
+```
+
+If the window stays black, capture where the pixels stop:
+
+```sh
+GST_DEBUG=v4l2*:5,videometa:5 ./target/release/usm-client --sink convert 2>&1 | \
+  tee /tmp/usm-debug.log | grep -E "decoder output|layout:|metadata:|repaired|assertion"
+
+# Does the sink work at all, without the decoder?
+gst-launch-1.0 videotestsrc pattern=smpte ! \
+  video/x-raw,width=1366,height=768,framerate=60/1 ! videoconvert ! waylandsink
+
+# Can GStreamer repack the tiled format on this machine?
+gst-launch-1.0 videotestsrc pattern=smpte num-buffers=120 ! \
+  video/x-raw,format=NV12_16L32S,width=1366,height=768,framerate=60/1 ! \
+  videoconvert ! waylandsink
+```
+
 `tools/usm-display-probe.sh` answers the remaining display questions with
 measurements rather than guesses: how much CPU `videoconvert` costs, where
 the pixels travel, whether the compositor accepts NV12 DMA-BUF, whether
@@ -185,4 +230,7 @@ usm-host --test-source                  # no portal dialog needed
 usm-host --capture-only                 # capture rate only
 usm-host --source-file stream.h264      # send a pre-encoded file, no encoder needed
 usm-client --sink software              # decode without a display
+cargo run --release --example meta_probe -- --meta 64x64 --caps 1366x768 \
+                                        --layout 1408x768
+                                        # reproduce the stale-metadata bug
 ```

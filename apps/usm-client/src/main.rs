@@ -11,6 +11,9 @@ use gstreamer_app as gst_app;
 use socket2::{Domain, Protocol, Socket, Type};
 use usm_protocol::{Header, Kind, PushResult, Reassembler, CONTROL_PORT, VIDEO_PORT};
 
+mod videometa;
+use videometa::{FrameLayout, LumaStats, Repair};
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum SinkMode {
     /// Try DMA-BUF passthrough, fall back to software conversion.
@@ -79,10 +82,45 @@ struct Args {
     dry_run: bool,
 }
 
+/// Per-stage counters. A frame that is decoded is not necessarily converted,
+/// and a frame that is converted is not necessarily shown, so each stage gets
+/// its own counter; comparing them tells where the picture is lost.
+#[derive(Default)]
+struct PipelineStats {
+    /// Buffers leaving the decoder.
+    decoded: AtomicU64,
+    /// Buffers leaving `videoconvert` (only present on the convert path).
+    converted: AtomicU64,
+    /// Buffers arriving at the final sink.
+    displayed: AtomicU64,
+    /// Decoded buffers whose video metadata had to be repaired.
+    repaired: AtomicU64,
+    /// Repairs that could not be applied.
+    repair_failed: AtomicU64,
+    /// Sampled frames that were uniformly black.
+    black_frames: AtomicU64,
+    /// Most recent luma sample of the decoder output.
+    last_luma: Mutex<Option<LumaStats>>,
+    /// Most recent luma sample after `videoconvert`.
+    last_converted_luma: Mutex<Option<LumaStats>>,
+}
+
+impl PipelineStats {
+    fn reset_interval(&self) {
+        self.decoded.store(0, Ordering::Relaxed);
+        self.converted.store(0, Ordering::Relaxed);
+        self.displayed.store(0, Ordering::Relaxed);
+        self.repaired.store(0, Ordering::Relaxed);
+        self.repair_failed.store(0, Ordering::Relaxed);
+        self.black_frames.store(0, Ordering::Relaxed);
+    }
+}
+
 struct Receiver {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
-    rendered: Arc<AtomicU64>,
+    stats: Arc<PipelineStats>,
+    has_converter: bool,
     mode: &'static str,
 }
 
@@ -171,11 +209,39 @@ impl Receiver {
         gst::Element::link_many(&elements)?;
 
         let sink = elements.last().unwrap();
-        let rendered = Arc::new(AtomicU64::new(0));
+        let stats = Arc::new(PipelineStats::default());
+
+        // The decoder's src pad is where the stale GstVideoMeta first appears.
+        // Inspect and repair it before videoconvert/waylandsink maps the buffer.
+        if let Some(pad) = elements[2].static_pad("src") {
+            attach_decoder_probe(&pad, Arc::clone(&stats));
+        }
+
+        let has_converter = mode == "convert";
+        if has_converter {
+            if let Some(pad) = elements[3].static_pad("src") {
+                let counter = Arc::clone(&stats);
+                pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                    let count = counter.converted.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count % 30 == 1 {
+                        if let Some(buffer) = info.buffer() {
+                            let layout =
+                                pad.current_caps().as_ref().and_then(FrameLayout::from_caps);
+                            if let Some(luma) = videometa::luma_stats(buffer, layout.as_ref(), 4096)
+                            {
+                                *counter.last_converted_luma.lock().unwrap() = Some(luma);
+                            }
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
+        }
+
         if let Some(pad) = sink.static_pad("sink") {
-            let counter = Arc::clone(&rendered);
+            let counter = Arc::clone(&stats);
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                counter.fetch_add(1, Ordering::Relaxed);
+                counter.displayed.fetch_add(1, Ordering::Relaxed);
                 gst::PadProbeReturn::Ok
             });
         }
@@ -183,7 +249,8 @@ impl Receiver {
         Ok(Self {
             pipeline,
             appsrc,
-            rendered,
+            stats,
+            has_converter,
             mode,
         })
     }
@@ -212,6 +279,129 @@ impl Receiver {
             None => None,
         }
     }
+}
+
+/// Inspect every decoded buffer: repair broken `GstVideoMeta`, count decoded
+/// frames, and sample the luma plane so a black picture is visible in the logs.
+fn attach_decoder_probe(pad: &gst::Pad, stats: Arc<PipelineStats>) {
+    let cache: Mutex<Option<(String, Option<FrameLayout>)>> = Mutex::new(None);
+    let logged_repair = AtomicBool::new(false);
+    let logged_failure = AtomicBool::new(false);
+    let logged_black = AtomicBool::new(false);
+    let logged_luma = AtomicBool::new(false);
+
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let caps = pad.current_caps();
+        let caps_string = caps
+            .as_ref()
+            .map(|caps| caps.to_string())
+            .unwrap_or_default();
+        let (layout, changed) = {
+            let mut cache = cache.lock().unwrap();
+            let changed = cache
+                .as_ref()
+                .map(|(cached, _)| cached != &caps_string)
+                .unwrap_or(true);
+            if changed {
+                let layout = caps.as_ref().and_then(FrameLayout::from_caps);
+                match &layout {
+                    Some(layout) => {
+                        eprintln!(
+                            "usm-client: decoder output {caps_string}\n           layout: {}",
+                            layout.describe()
+                        );
+                    }
+                    None => {
+                        eprintln!("usm-client: decoder output {caps_string} (no raw video layout)")
+                    }
+                }
+                *cache = Some((caps_string, layout.clone()));
+            }
+            (
+                cache.as_ref().and_then(|(_, layout)| layout.clone()),
+                changed,
+            )
+        };
+
+        let Some(buffer) = info.buffer_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if changed {
+            if let Some(meta) = videometa::describe_meta(buffer) {
+                eprintln!("           metadata: {}", meta.describe());
+            }
+        }
+        let decoded = stats.decoded.fetch_add(1, Ordering::Relaxed) + 1;
+
+        if let Some(layout) = layout.as_ref() {
+            if layout.is_mediatek_tiled() {
+                match videometa::repair_meta(buffer, layout) {
+                    Repair::Unchanged => {}
+                    Repair::Added => {
+                        stats.repaired.fetch_add(1, Ordering::Relaxed);
+                        if !logged_repair.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "usm-client: added missing video metadata: {}",
+                                layout.describe()
+                            );
+                        }
+                    }
+                    Repair::Replaced { was } => {
+                        stats.repaired.fetch_add(1, Ordering::Relaxed);
+                        if !logged_repair.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "usm-client: repaired decoder metadata: was {}x{}, now {}x{} \
+                                 with the driver's padded layout {}",
+                                was.0,
+                                was.1,
+                                layout.width,
+                                layout.height,
+                                layout.describe()
+                            );
+                        }
+                    }
+                    Repair::Failed(err) => {
+                        stats.repair_failed.fetch_add(1, Ordering::Relaxed);
+                        if !logged_failure.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "usm-client: could not repair decoder metadata: {err} \
+                                 (the picture will stay black)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sampling every 30th frame (twice a second at 60 fps) is enough to
+        // tell a real picture from a black or never-decoded one.
+        if decoded % 30 == 1 {
+            match videometa::luma_stats(buffer, layout.as_ref(), 4096) {
+                Some(luma) => {
+                    if luma.is_black() {
+                        stats.black_frames.fetch_add(1, Ordering::Relaxed);
+                        if !logged_black.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "usm-client: decoded luma is uniformly zero — \
+                                 the decoder is producing black pictures"
+                            );
+                        }
+                    }
+                    *stats.last_luma.lock().unwrap() = Some(luma);
+                }
+                None => {
+                    if !logged_luma.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "usm-client: could not sample decoded luma \
+                             (no video metadata or the buffer cannot be mapped)"
+                        );
+                    }
+                }
+            }
+        }
+
+        gst::PadProbeReturn::Ok
+    });
 }
 
 fn main() -> Result<()> {
@@ -398,23 +588,81 @@ fn main() -> Result<()> {
             } else {
                 String::new()
             };
-            eprintln!(
-                "usm-client: {:.1} fps pushed, {:.1} fps rendered, {:.2} Mbit/s, \
-                 lost-frames {}, late {}, dup {}, bad {}{}",
-                report_frames as f64 / secs,
+
+            let (decoded, converted, displayed, repaired, failed, black, luma, converted_luma) =
                 receiver
                     .as_ref()
-                    .map(|r| r.rendered.load(Ordering::Relaxed) as f64 / secs)
-                    .unwrap_or(0.0),
+                    .map(|receiver| {
+                        (
+                            receiver.stats.decoded.load(Ordering::Relaxed),
+                            receiver
+                                .has_converter
+                                .then(|| receiver.stats.converted.load(Ordering::Relaxed)),
+                            receiver.stats.displayed.load(Ordering::Relaxed),
+                            receiver.stats.repaired.load(Ordering::Relaxed),
+                            receiver.stats.repair_failed.load(Ordering::Relaxed),
+                            receiver.stats.black_frames.load(Ordering::Relaxed),
+                            *receiver.stats.last_luma.lock().unwrap(),
+                            *receiver.stats.last_converted_luma.lock().unwrap(),
+                        )
+                    })
+                    .unwrap_or((0, None, 0, 0, 0, 0, None, None));
+
+            let have_converted = converted.unwrap_or(0) > 0;
+            let converted = match converted {
+                Some(count) => format!("{:.1} converted", count as f64 / secs),
+                None => "converted n/a".to_string(),
+            };
+            let meta = if repaired > 0 || failed > 0 {
+                format!(", meta repairs {repaired}, failures {failed}")
+            } else {
+                String::new()
+            };
+            let luma = match luma {
+                Some(luma) if decoded > 0 => format!(
+                    ", decoded luma {:.1}/255 (min {}, max {}){}",
+                    luma.mean,
+                    luma.min,
+                    luma.max,
+                    if luma.is_black() { " (BLACK)" } else { "" }
+                ),
+                _ => String::new(),
+            };
+            let converted_luma = match converted_luma {
+                Some(luma) if have_converted => format!(
+                    ", converted luma {:.1}/255 (max {}){}",
+                    luma.mean,
+                    luma.max,
+                    if luma.is_black() { " (BLACK)" } else { "" }
+                ),
+                _ => String::new(),
+            };
+            let black = if black > 0 {
+                format!(", black samples {black}")
+            } else {
+                String::new()
+            };
+
+            eprintln!(
+                "usm-client: {:.1} fps pushed, {:.1} decoded, {}, {:.1} displayed, \
+                 {:.2} Mbit/s, lost-frames {}, late {}, dup {}, bad {}{}{}{}{}{}",
+                report_frames as f64 / secs,
+                decoded as f64 / secs,
+                converted,
+                displayed as f64 / secs,
                 report_bytes as f64 * 8.0 / secs / 1e6,
                 s.frames_dropped,
                 s.late_packets,
                 s.duplicate_packets,
                 s.malformed_packets,
-                latency
+                latency,
+                meta,
+                luma,
+                converted_luma,
+                black
             );
             if let Some(receiver) = receiver.as_ref() {
-                receiver.rendered.store(0, Ordering::Relaxed);
+                receiver.stats.reset_interval();
             }
             report_at = Instant::now();
             report_frames = 0;
@@ -560,3 +808,84 @@ fn push_frame(appsrc: &gst_app::AppSrc, data: &[u8], discont: bool, elapsed: Dur
 /// The default video port, exported for the documentation and tests.
 #[allow(dead_code)]
 const DEFAULT_VIDEO_PORT: u16 = VIDEO_PORT;
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use gstreamer_video as gst_video;
+
+    /// Feed `videoconvert` a frame whose metadata claims 64x64, exactly like
+    /// the MT8189 decoder does, and check that the src-pad probe repairs it
+    /// before the converter maps the buffer.
+    #[test]
+    fn decoder_probe_repairs_a_stale_meta_and_forwards_pixels() {
+        gst::init().unwrap();
+
+        let pipeline = gst::Pipeline::new();
+        let appsrc = gst_app::AppSrc::builder()
+            .is_live(true)
+            .format(gst::Format::Time)
+            .build();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "NV12_16L32S")
+            .field("width", 1366i32)
+            .field("height", 768i32)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build();
+        appsrc.set_caps(Some(&caps));
+        let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+
+        let elements: Vec<gst::Element> = vec![appsrc.clone().upcast(), convert, sink.clone()];
+        pipeline.add_many(&elements).unwrap();
+        gst::Element::link_many(&elements).unwrap();
+
+        let stats = Arc::new(PipelineStats::default());
+        attach_decoder_probe(&appsrc.static_pad("src").unwrap(), Arc::clone(&stats));
+        let counter = Arc::clone(&stats);
+        sink.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.displayed.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let layout = FrameLayout::from_caps(&caps).unwrap();
+        let mut buffer = gst::Buffer::with_size(layout.size).unwrap();
+        {
+            let mut map = buffer.get_mut().unwrap().map_writable().unwrap();
+            for (index, byte) in map.iter_mut().enumerate() {
+                *byte = ((index / 977) % 256) as u8;
+            }
+        }
+        {
+            let buffer = buffer.get_mut().unwrap();
+            gst_video::VideoMeta::add_full(
+                buffer,
+                gst_video::VideoFrameFlags::empty(),
+                gst_video::VideoFormat::Nv1216l32s,
+                64,
+                64,
+                &[0, 65536],
+                &[131076, 131076],
+            )
+            .unwrap();
+        }
+        appsrc.push_buffer(buffer).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(stats.decoded.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.repaired.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.repair_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.displayed.load(Ordering::Relaxed), 1);
+        let luma = (*stats.last_luma.lock().unwrap()).expect("luma sample");
+        assert!(luma.max > 0, "the repaired frame must not be black");
+
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+}

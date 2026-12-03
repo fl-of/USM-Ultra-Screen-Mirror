@@ -25,11 +25,12 @@ ROOT="$(dirname "$HERE")"
 MODE="${1:-}"
 PEER="${2:-}"
 SINK="${3:-convert}"
-EXTRA="${4:-}"
+EXTRA="${3:-}"
 
 FAILURES=0
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { FAILURES=$((FAILURES + 1)); printf 'FAIL  %s\n' "$*"; }
+warn() { printf 'WARN  %s\n' "$*"; }
 info() { printf '      %s\n' "$*"; }
 
 find_bin() {
@@ -82,7 +83,9 @@ receiver)
 
   LAST=$(grep "fps pushed" "$OUT/client.log" | tail -1)
   PUSHED=$(echo "$LAST" | sed -nE 's/.*: ([0-9.]+) fps pushed.*/\1/p')
-  RENDERED=$(echo "$LAST" | sed -nE 's/.*fps pushed, ([0-9.]+) fps rendered.*/\1/p')
+  DECODED=$(echo "$LAST" | sed -nE 's/.*fps pushed, ([0-9.]+) decoded.*/\1/p')
+  CONVERTED=$(echo "$LAST" | sed -nE 's/.* decoded, ([0-9.]+) converted.*/\1/p')
+  DISPLAYED=$(echo "$LAST" | sed -nE 's/.* ([0-9.]+) displayed.*/\1/p')
   LOST=$(echo "$LAST" | sed -nE 's/.*lost-frames ([0-9]+).*/\1/p')
 
   echo
@@ -99,16 +102,56 @@ receiver)
       info "is the sender running, and is the port reachable?"
       tail -20 "$OUT/client.log"
     fi
-    if awk -v r="${RENDERED:-0}" 'BEGIN{exit !(r > 1)}'; then
-      pass "the decoder rendered frames (${RENDERED} fps)"
+    if awk -v d="${DECODED:-0}" 'BEGIN{exit !(d > 1)}'; then
+      pass "the decoder produced frames (${DECODED} fps decoded)"
     else
-      fail "the decoder rendered nothing"
+      fail "the decoder produced nothing (${DECODED:-0} fps decoded)"
+    fi
+    if [ "$SINK" = "convert" ]; then
+      if awk -v c="${CONVERTED:-0}" 'BEGIN{exit !(c > 1)}'; then
+        pass "videoconvert produced frames (${CONVERTED} fps converted)"
+      else
+        fail "videoconvert produced nothing (${CONVERTED:-0} fps converted)"
+      fi
+      if awk -v c="${CONVERTED:-0}" -v d="${DECODED:-1}" \
+           'BEGIN{exit !(d > 0 && c >= 0.9 * d)}'; then
+        pass "conversion kept up with decoding"
+      else
+        warn "conversion fell behind decoding (${CONVERTED:-0} vs ${DECODED:-0} fps)"
+      fi
+    fi
+    if awk -v r="${DISPLAYED:-0}" 'BEGIN{exit !(r > 1)}'; then
+      pass "frames reached the sink (${DISPLAYED} fps displayed)"
+    else
+      fail "no frames reached the sink (${DISPLAYED:-0} fps displayed)"
+    fi
+    if awk -v r="${DISPLAYED:-0}" -v d="${DECODED:-1}" \
+         'BEGIN{exit !(d > 0 && r >= 0.9 * d)}'; then
+      pass "the sink received the decoded frames"
+    else
+      warn "the sink received fewer frames than the decoder produced"
     fi
     if [ "${LOST:-1}" = "0" ]; then
       pass "no frames were lost in the reassembler"
     else
       fail "${LOST} frames were lost in the reassembler"
     fi
+  fi
+
+  if grep -q "repaired decoder metadata" "$OUT/client.log"; then
+    pass "the decoder metadata was repaired: $(grep -m1 'repaired decoder metadata' "$OUT/client.log")"
+  elif grep -q "could not repair decoder metadata" "$OUT/client.log"; then
+    fail "$(grep -m1 'could not repair decoder metadata' "$OUT/client.log")"
+  fi
+  if grep -q "gst_video_frame_map_id: assertion 'info->width <= meta->width' failed" \
+       "$OUT/client.log"; then
+    fail "the metadata assertion is still firing — the repair did not take effect"
+  fi
+  if grep -q "(BLACK)" "$OUT/client.log"; then
+    warn "the decoder is producing uniformly black pictures — check the repair and the sender"
+  fi
+  if echo "$LAST" | grep -qE "meta repairs [0-9]+, failures [1-9]"; then
+    fail "some decoder metadata repairs failed"
   fi
 
   if awk -v c="$CPU" 'BEGIN{exit !(c < 50)}'; then

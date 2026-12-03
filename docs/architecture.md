@@ -241,13 +241,28 @@ the MT8189 `mtk-vcodec-dec` stateless decoder in `/dev/video5`. The decoder
 expects parsed H.264 slices (`S264`) and produces DMA-BUF frames.
 
 **Measured on the Chromebook:** hardware decode works and no software decoder
-appears in the pipeline. The decoder's output format is `NV12_16L32S`.
+appears in the pipeline. The decoder's output format is `NV12_16L32S`,
+MediaTek's tiled MM21 layout: luma is stored in 16×32 tiles and chroma in
+16×16 tiles, tile-major. It is **not** plain NV12 with a padded stride.
 
-`NV12_16L32S` is *not* a tiled format. It is plain NV12 with the stride
-padded: for 1366 pixels the luma stride is 1376 (`round_up(1366, 16)`) and
-the height is padded to a multiple of 32 rows, so one frame occupies
-1376 × 768 × 1.5 = 1 585 152 bytes. GStreamer knows this format natively
-(`videoconvert` lists it), so no custom colour-space handling is needed.
+The driver allocates capture buffers from the coded picture size rounded up
+to 64 pixels (`VCODEC_DEC_ALIGNED_64`), so a 1366×768 stream is stored as
+1408×768: luma occupies 1 081 344 bytes and the whole frame 1 622 016 bytes.
+GStreamer's `GstVideoInfo` knows the tiling rules and reproduces those strides
+and offsets from 64-aligned caps.
+
+**Stale `GstVideoMeta` workaround.** The capture format is negotiated before
+the MT8189 driver knows the picture size, so `VIDIOC_G_FMT` returns the 64×64
+placeholder and GStreamer copies that into every decoded buffer's
+`GstVideoMeta`. The caps still carry 1366×768 from the H.264 SPS, so mapping
+the buffer fails with `gst_video_frame_map_id: assertion 'info->width <=
+meta->width' failed`. `videoconvert` then forwards the unconverted buffer and
+the window stays black at full frame rate. `usm-client` rebuilds the metadata
+on the decoder's src pad from the 64-aligned caps layout (visible size
+1366×768, driver strides/offsets), before `videoconvert` or the sink can map
+it. The repair is logged once, and `--stats-interval 2` reports decoded,
+converted and displayed frames plus a luma sample, so a black picture is
+distinguishable from a delivery problem.
 
 ### 5.2 Display — decided by the Phase 2 probe
 
@@ -260,10 +275,10 @@ format*.
 The candidate paths, in order of preference:
 
 1. **`videoconvert ! waylandsink` — chosen.** Works on the Chromebook. The
-   conversion is a repack of a linear format (1.5 MB per frame), not a
-   colour-space conversion, and it is cheap: measured at **1.2 % of one
-   core** on the Lenovo for the full 1366×768@60 repack. `tools/usm-display-probe.sh`
-   measures the same thing on the Chromebook.
+   conversion repacks the tiled frame into linear NV12 (1.5–1.6 MB per frame)
+   and is cheap: measured at **1.2 % of one core** on the Lenovo for the full
+   1366×768@60 repack. `tools/usm-display-probe.sh` measures the same thing
+   on the Chromebook.
 2. **DMA-BUF passthrough — not available as it stands.** It would need a
    small element that re-labels the caps to `DMA_DRM` and attaches the
    right DRM format/modifier, *and* a compositor that advertises NV12 in
@@ -322,9 +337,11 @@ Sender: encoded fps, captured fps, raw capture fps, bitrate, frames sent,
 bytes sent, IDR count, and the delay the frames waited inside the capture +
 encode pipeline.
 
-Receiver: pushed fps, rendered fps, bitrate, dropped frames, late packets,
-duplicate packets, malformed packets, and the in-band transport latency
-(minimum, average, maximum).
+Receiver: pushed fps, decoded fps, converted fps (on the convert path),
+displayed fps, bitrate, dropped frames, late packets, duplicate packets,
+malformed packets, metadata repairs/failures, luma samples of the decoder and
+converter output, and the in-band transport latency (minimum, average,
+maximum).
 
 The three capture counters exist because the portal turned out to be the
 limiting stage on the sender: `raw` counts buffers leaving `pipewiresrc`,

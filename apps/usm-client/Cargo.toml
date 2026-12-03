@@ -13,5 +13,6 @@ clap.workspace = true
 
 gstreamer = { version = "0.25", features = ["v1_20"] }
 gstreamer-app = { version = "0.25", features = ["v1_20"] }
+gstreamer-video = { version = "0.25", features = ["v1_22"] }
 
 socket2 = "0.6"

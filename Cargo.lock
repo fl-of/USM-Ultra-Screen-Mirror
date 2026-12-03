@@ -942,6 +942,7 @@ dependencies = [
  "clap",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-video",
  "socket2",
  "usm-protocol",
 ]

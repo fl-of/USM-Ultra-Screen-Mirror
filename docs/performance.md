@@ -146,7 +146,7 @@ comfortable; jitter is the risk on 2.4 GHz.
 | Test | Result |
 |---|---|
 | Sender → UDP → reassembler, 60 fps at 8 Mbit/s | 60.0 fps pushed, 0 frames lost, 0 late, 0 malformed |
-| Same, decoded (`h264parse` → `openh264dec`) | 60.1 fps pushed, **60.1 fps rendered** |
+| Same, decoded (`h264parse` → `openh264dec`) | 60.1 fps pushed, **60.1 fps decoded** |
 | 2 % packet loss + 1 % reordering through `tools/usm-lossy-proxy.py` | incomplete frames dropped as designed, gaps detected, keyframes requested, sender answered with extra IDRs (3–4 per 2 s instead of the 2 the GOP produces) |
 | Protocol unit tests | 9/9 |
 | Lossy UDP loopback integration test | pass |
@@ -159,10 +159,10 @@ incomplete, and the sender's IDR rate rises exactly as needed to resync.
 
 A dropped frame does not only remove one picture. H.264 is predictive: the
 next frame references the missing one, so the decoder cannot produce anything
-until an IDR arrives. The rendered rate therefore collapses far faster than
+until an IDR arrives. The decoded rate therefore collapses far faster than
 the frame loss rate:
 
-| Packet loss | Frames pushed | Frames rendered |
+| Packet loss | Frames pushed | Frames decoded |
 |---|---|---|
 | 0 % | 60 fps | 60 fps |
 | 0.1 % | 58 fps | 32–55 fps |
@@ -172,7 +172,7 @@ Two things limit the damage:
 
 - The receiver detects the gap and asks for an IDR immediately.
 - `--keyframe-interval-ms` (default 250) bounds how often it may ask. Lowering
-  it to 150 ms raised the rendered rate at 2 % loss from 5 fps to 13 fps, at
+  it to 150 ms raised the decoded rate at 2 % loss from 5 fps to 13 fps, at
   the cost of an extra ~100 kB IDR per request.
 
 A clean local network does not lose packets at all; this behaviour only
@@ -232,12 +232,19 @@ Measured on the ASUS Chromebook CM1406 (MT8189).
 | Software fallback | none — no `avdec_h264` / `openh264dec` in the pipeline |
 | Decode speed | a 1366×768@60 stream (600 frames) decoded in **1.11 s** ≈ 9× real time |
 | Output format | `NV12_16L32S` |
-| Layout | **linear NV12**, luma stride 1376 (`round_up(1366, 16)`), height padded to 32 rows, 1 585 152 bytes per frame |
+| Layout | **tiled MM21**: 16×32 luma tiles, 16×16 chroma tiles, tile-major; driver pads the 1366×768 picture to 1408×768, so one frame is 1 622 016 bytes |
 | Memory | DMA-BUF |
 
-`NV12_16L32S` is *not* tiled. The `16L32S` suffix is the MediaTek alignment
-convention (16-byte horizontal, 32-row vertical), and GStreamer 1.28 knows the
-format natively, so `videoconvert` can repack it without any custom code.
+`NV12_16L32S` is GStreamer's name for MediaTek's tiled MM21 layout, not a
+linear format with an alignment suffix. The driver allocates capture buffers
+from the coded size rounded up to 64 pixels, so the real storage is 1408×768
+for a 1366×768 stream even though the caps and the visible picture stay
+1366×768. `videoconvert` implements the tiling rules and repacks the frame
+without any custom code.
+
+The receiver also repairs the decoder's stale `GstVideoMeta` (64×64 while the
+picture is 1366×768) on the decoder's src pad; see
+[architecture.md §5.1](architecture.md).
 
 ### Why the zero-copy path is not available as it stands
 
@@ -264,9 +271,10 @@ NV12_16L32S ! videoconvert ! fakesink sync=true` at 60 fps, CPU read from
 | Full `NV12_16L32S → NV12` repack at 1366×768@60 | **1.2 %** |
 | Whole receive chain, software decoder, 60 fps | 19.8 % |
 
-The repack is a stride-and-copy of a linear format — 1.5 MB per frame, about
-90 MB/s — not a colour-space conversion. `tools/usm-display-probe.sh` repeats
-both measurements on the Chromebook and adds the display stage.
+The repack is a tile-aware copy from tiled MM21 into linear NV12 — 1.5–1.6 MB
+per frame, about 95 MB/s — not a colour-space conversion.
+`tools/usm-display-probe.sh` repeats both measurements on the Chromebook and
+adds the display stage.
 
 ### GPU paths
 

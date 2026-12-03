@@ -103,10 +103,10 @@ else
   grep -aiE "video/x-raw|format=|width=|height=|framerate=|DMABuf|SystemMemory" \
     "$OUT/caps.log" | head -20 | tee -a "$SUMMARY"
   if grep -qa "NV12_16L32S" "$OUT/caps.log"; then
-    pass "decoder output is NV12_16L32S (MediaTek linear NV12, 16-byte aligned stride)"
-    info "NV12_16L32S is NOT tiled: it is plain NV12 with a padded stride"
+    pass "decoder output is NV12_16L32S (MediaTek tiled MM21: 16x32 luma, 16x16 chroma tiles)"
+    info "capture buffers are padded to 64 px: 1366x768 is stored as 1408x768 (1622016 bytes)"
   elif grep -qaE "MM21|MT21" "$OUT/caps.log"; then
-    warn "decoder output is a tiled MediaTek format — the compositor would have to untile it"
+    warn "decoder output is an unnamed tiled MediaTek format — check GStreamer's tile support"
   else
     info "decoder output format is in the caps above"
   fi
@@ -114,6 +114,22 @@ else
     pass "decoder hands out DMA-BUF buffers (zero copy into the pipeline)"
   else
     warn "decoder is not using DMA-BUF — the buffers are copied out of the driver"
+  fi
+fi
+
+if [ -s "$SRC" ] && have gst-inspect-1.0 && gst-inspect-1.0 "$DEC" >/dev/null 2>&1; then
+  head1 "Decoder video metadata"
+  gst-launch-1.0 -v filesrc location="$SRC" ! h264parse ! "$DEC" \
+    ! videoconvert ! fakesink num-buffers=20 >"$OUT/meta.log" 2>&1
+  if grep -q "gst_video_frame_map_id: assertion 'info->width <= meta->width'" \
+       "$OUT/meta.log"; then
+    fail "the decoder's GstVideoMeta is smaller than the caps — this is the black-window bug"
+    info "usm-client repairs it on the src pad: was 64x64, now 1366x768, storage 1408x768"
+    info "run usm-client --sink convert and look for 'repaired decoder metadata'"
+  elif grep -qa "video/x-raw" "$OUT/meta.log"; then
+    pass "decoder metadata is consistent with the caps (videoconvert mapped every buffer)"
+  else
+    warn "the decoder + videoconvert probe did not negotiate — check $OUT/meta.log"
   fi
 fi
 
@@ -199,7 +215,7 @@ else
   grep -aE "caps = |video/x-raw" "$OUT/convert-caps.log" | head -6 | tee -a "$SUMMARY"
   if grep -qa "video/x-raw(memory:SystemMemory)" "$OUT/convert-caps.log"; then
     pass "videoconvert produces system memory — the DMA-BUF is downloaded and copied"
-    info "the copy is unavoidable on this path: the format changes from NV12_16L32S to NV12"
+    info "the copy is unavoidable on this path: videoconvert untiles NV12_16L32S into linear NV12"
   else
     info "the memory type after videoconvert is in the caps above"
   fi
@@ -267,7 +283,7 @@ if have wayland-info; then
   DMABUF_FORMATS=$(wayland-info 2>/dev/null | sed -n '/zwp_linux_dmabuf_v1/,/^interface/p')
   if echo "$DMABUF_FORMATS" | grep -qiE 'NV12'; then
     pass "the compositor accepts NV12 DMA-BUF — a zero-copy path is possible"
-    info "the decoder's NV12_16L32S is linear NV12, so only the stride has to match"
+    info "the decoder's NV12_16L32S is tiled, so the compositor would need MM21/MT21 support, not just NV12"
   else
     warn "the compositor does not advertise NV12 — a DMA-BUF NV12 import will fail"
   fi
