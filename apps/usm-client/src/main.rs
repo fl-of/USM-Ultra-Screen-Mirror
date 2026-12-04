@@ -93,6 +93,14 @@ struct PipelineStats {
     converted: AtomicU64,
     /// Buffers arriving at the final sink.
     displayed: AtomicU64,
+    /// Keyframe requests sent because a frame was missing.
+    keyframe_requests: AtomicU64,
+    /// Complete keyframes that arrived from the network.
+    keyframes: AtomicU64,
+    /// Frames pushed downstream with `DISCONT` after a gap.
+    disconts: AtomicU64,
+    /// Frames `appsrc` refused (pipeline shutting down or flushing).
+    push_failed: AtomicU64,
     /// Decoded buffers whose video metadata had to be repaired.
     repaired: AtomicU64,
     /// Repairs that could not be applied.
@@ -110,6 +118,10 @@ impl PipelineStats {
         self.decoded.store(0, Ordering::Relaxed);
         self.converted.store(0, Ordering::Relaxed);
         self.displayed.store(0, Ordering::Relaxed);
+        self.keyframe_requests.store(0, Ordering::Relaxed);
+        self.keyframes.store(0, Ordering::Relaxed);
+        self.disconts.store(0, Ordering::Relaxed);
+        self.push_failed.store(0, Ordering::Relaxed);
         self.repaired.store(0, Ordering::Relaxed);
         self.repair_failed.store(0, Ordering::Relaxed);
         self.black_frames.store(0, Ordering::Relaxed);
@@ -122,6 +134,8 @@ struct Receiver {
     stats: Arc<PipelineStats>,
     has_converter: bool,
     mode: &'static str,
+    /// Final sink, used to read its presentation statistics.
+    sink: gst::Element,
 }
 
 impl Receiver {
@@ -208,7 +222,7 @@ impl Receiver {
         }
         gst::Element::link_many(&elements)?;
 
-        let sink = elements.last().unwrap();
+        let sink = elements.last().unwrap().clone();
         let stats = Arc::new(PipelineStats::default());
 
         // The decoder's src pad is where the stale GstVideoMeta first appears.
@@ -252,6 +266,7 @@ impl Receiver {
             stats,
             has_converter,
             mode,
+            sink,
         })
     }
 
@@ -278,6 +293,85 @@ impl Receiver {
             },
             None => None,
         }
+    }
+
+    /// `waylandsink` reports what it actually rendered and dropped. A pad
+    /// probe only proves that a buffer reached the element, not that the
+    /// compositor presented it.
+    fn sink_rendered(&self) -> Option<(u64, u64)> {
+        self.sink.find_property("stats")?;
+        let stats = self.sink.property::<gst::Structure>("stats");
+        let rendered = stats.get::<u64>("rendered").ok()?;
+        let dropped = stats.get::<u64>("dropped").ok()?;
+        Some((rendered, dropped))
+    }
+
+    /// Bytes currently queued inside `appsrc`. A non-zero long-lived value
+    /// means the decoder is falling behind.
+    fn appsrc_level(&self) -> u64 {
+        if self.appsrc.find_property("current-level-bytes").is_some() {
+            self.appsrc.property::<u64>("current-level-bytes")
+        } else {
+            0
+        }
+    }
+
+    /// Number of encoded frames currently queued inside `appsrc`.
+    fn appsrc_buffers(&self) -> u64 {
+        if self.appsrc.find_property("current-level-buffers").is_some() {
+            self.appsrc.property::<u64>("current-level-buffers")
+        } else {
+            0
+        }
+    }
+}
+
+/// Accumulate inter-arrival or processing durations for one report interval.
+#[derive(Default)]
+struct Timing {
+    last: Option<Instant>,
+    sum_us: u64,
+    min_us: u64,
+    max_us: u64,
+    samples: u64,
+}
+
+impl Timing {
+    fn tick(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            self.add(now.duration_since(last));
+        }
+        self.last = Some(now);
+    }
+
+    fn add(&mut self, value: Duration) {
+        let us = value.as_micros() as u64;
+        self.sum_us += us;
+        self.samples += 1;
+        if self.min_us == 0 || us < self.min_us {
+            self.min_us = us;
+        }
+        if us > self.max_us {
+            self.max_us = us;
+        }
+    }
+
+    /// Return `avg/min/max` in milliseconds and reset the interval counters.
+    fn take(&mut self) -> Option<(f64, f64, f64)> {
+        if self.samples == 0 {
+            return None;
+        }
+        let avg = self.sum_us as f64 / self.samples as f64 / 1000.0;
+        let out = Some((
+            avg,
+            self.min_us as f64 / 1000.0,
+            self.max_us as f64 / 1000.0,
+        ));
+        self.sum_us = 0;
+        self.min_us = 0;
+        self.max_us = 0;
+        self.samples = 0;
+        out
     }
 }
 
@@ -423,11 +517,16 @@ fn main() -> Result<()> {
 
     // Video and control use separate sockets: the sender binds the control
     // port for discovery, the receiver binds the video port for the stream.
-    let video = make_socket(args.listen, false)?;
-    let control = make_socket(
+    let (video, video_bufs) = make_socket(args.listen, false)?;
+    let (control, _control_bufs) = make_socket(
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, args.control_port)),
         true,
     )?;
+    eprintln!(
+        "usm-client: UDP recv buffer {} KiB (requested 8192 KiB; the kernel \
+         cap is net.core.rmem_max)",
+        video_bufs.recv / 1024
+    );
 
     let have_video = Arc::new(AtomicBool::new(false));
     let host_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
@@ -465,6 +564,14 @@ fn main() -> Result<()> {
     let mut latency_max = 0.0f64;
     let mut latency_sum = 0.0f64;
     let mut latency_samples: u64 = 0;
+    // Inter-arrival time of complete frames and time spent inside
+    // `appsrc.push_buffer`, both reset at each report.
+    let mut frame_timing = Timing::default();
+    let mut push_timing = Timing::default();
+    // `waylandsink` reports cumulative rendered/dropped counts; keep the
+    // previous totals to turn them into per-interval rates.
+    let mut last_rendered: u64 = 0;
+    let mut last_sink_dropped: u64 = 0;
 
     loop {
         // A sink that cannot handle the decoder's output format only fails
@@ -486,6 +593,9 @@ fn main() -> Result<()> {
                     next.start()?;
                     receiver = Some(next);
                     last_pushed = None;
+                    // A new sink starts its own cumulative counters.
+                    last_rendered = 0;
+                    last_sink_dropped = 0;
                 }
                 None => return Err(anyhow!("pipeline failed: {message}")),
             }
@@ -505,6 +615,7 @@ fn main() -> Result<()> {
                 match reassembler.push(&datagram[..n]) {
                     PushResult::Complete => {
                         let meta = reassembler.meta().unwrap();
+                        frame_timing.tick(Instant::now());
                         let gap = last_pushed
                             .map(|id| id.wrapping_add(1) != meta.frame_id)
                             .unwrap_or(false);
@@ -516,16 +627,33 @@ fn main() -> Result<()> {
                             if let Some(host) = *host_addr.lock().unwrap() {
                                 request_keyframe(&control, host);
                                 last_keyframe_request = Instant::now();
+                                if let Some(receiver) = receiver.as_ref() {
+                                    receiver
+                                        .stats
+                                        .keyframe_requests
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
 
                         if let Some(receiver) = receiver.as_ref() {
-                            push_frame(
+                            if meta.keyframe {
+                                receiver.stats.keyframes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let push_start = Instant::now();
+                            let pushed = push_frame(
                                 &receiver.appsrc,
                                 reassembler.frame(),
                                 gap,
                                 started.elapsed(),
                             );
+                            push_timing.add(push_start.elapsed());
+                            if gap {
+                                receiver.stats.disconts.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if !pushed {
+                                receiver.stats.push_failed.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         last_pushed = Some(meta.frame_id);
                         reassembler.recycle();
@@ -580,38 +708,93 @@ fn main() -> Result<()> {
             let s = &reassembler.stats;
             let latency = if latency_samples > 0 {
                 format!(
-                    ", transport {:.1} ms (min {:.1}, max {:.1})",
+                    "transport {:.1} ms (min {:.1}, max {:.1})",
                     latency_sum / latency_samples as f64,
                     latency_min.unwrap_or(0.0),
                     latency_max
                 )
             } else {
-                String::new()
+                "transport n/a".to_string()
+            };
+            let frame_gap = match frame_timing.take() {
+                Some((avg, min, max)) => format!("frame gap {avg:.1}/{min:.1}/{max:.1} ms"),
+                None => "frame gap n/a".to_string(),
+            };
+            let push_time = match push_timing.take() {
+                Some((avg, min, max)) => format!("push {avg:.2}/{min:.2}/{max:.2} ms"),
+                None => "push n/a".to_string(),
             };
 
-            let (decoded, converted, displayed, repaired, failed, black, luma, converted_luma) =
-                receiver
-                    .as_ref()
-                    .map(|receiver| {
-                        (
-                            receiver.stats.decoded.load(Ordering::Relaxed),
-                            receiver
-                                .has_converter
-                                .then(|| receiver.stats.converted.load(Ordering::Relaxed)),
-                            receiver.stats.displayed.load(Ordering::Relaxed),
-                            receiver.stats.repaired.load(Ordering::Relaxed),
-                            receiver.stats.repair_failed.load(Ordering::Relaxed),
-                            receiver.stats.black_frames.load(Ordering::Relaxed),
-                            *receiver.stats.last_luma.lock().unwrap(),
-                            *receiver.stats.last_converted_luma.lock().unwrap(),
-                        )
-                    })
-                    .unwrap_or((0, None, 0, 0, 0, 0, None, None));
+            let sink_counts = receiver
+                .as_ref()
+                .and_then(|receiver| receiver.sink_rendered());
+            let (
+                decoded,
+                converted,
+                displayed,
+                kf_requests,
+                keyframes,
+                disconts,
+                push_failed,
+                repaired,
+                failed,
+                black,
+                luma,
+                converted_luma,
+                queue_bytes,
+                queue_buffers,
+                rendered_delta,
+                sink_dropped_delta,
+            ) = receiver
+                .as_ref()
+                .map(|receiver| {
+                    let rendered_delta =
+                        sink_counts.map(|(rendered, _)| rendered.saturating_sub(last_rendered));
+                    let sink_dropped_delta =
+                        sink_counts.map(|(_, dropped)| dropped.saturating_sub(last_sink_dropped));
+                    (
+                        receiver.stats.decoded.load(Ordering::Relaxed),
+                        receiver
+                            .has_converter
+                            .then(|| receiver.stats.converted.load(Ordering::Relaxed)),
+                        receiver.stats.displayed.load(Ordering::Relaxed),
+                        receiver.stats.keyframe_requests.load(Ordering::Relaxed),
+                        receiver.stats.keyframes.load(Ordering::Relaxed),
+                        receiver.stats.disconts.load(Ordering::Relaxed),
+                        receiver.stats.push_failed.load(Ordering::Relaxed),
+                        receiver.stats.repaired.load(Ordering::Relaxed),
+                        receiver.stats.repair_failed.load(Ordering::Relaxed),
+                        receiver.stats.black_frames.load(Ordering::Relaxed),
+                        *receiver.stats.last_luma.lock().unwrap(),
+                        *receiver.stats.last_converted_luma.lock().unwrap(),
+                        receiver.appsrc_level(),
+                        receiver.appsrc_buffers(),
+                        rendered_delta,
+                        sink_dropped_delta,
+                    )
+                })
+                .unwrap_or((
+                    0, None, 0, 0, 0, 0, 0, 0, 0, 0, None, None, 0, 0, None, None,
+                ));
+
+            if let Some((rendered, dropped)) = sink_counts {
+                // Keep the cumulative totals for the next interval.
+                last_rendered = rendered;
+                last_sink_dropped = dropped;
+            }
 
             let have_converted = converted.unwrap_or(0) > 0;
             let converted = match converted {
-                Some(count) => format!("{:.1} converted", count as f64 / secs),
-                None => "converted n/a".to_string(),
+                Some(count) => format!("{:.1} conv", count as f64 / secs),
+                None => "conv n/a".to_string(),
+            };
+            let rendered = match rendered_delta {
+                Some(count) => format!("{:.1} rendered", count as f64 / secs),
+                None => "rendered n/a".to_string(),
+            };
+            let sink_dropped = match sink_dropped_delta {
+                Some(count) => format!("{:.1} sink-dropped", count as f64 / secs),
+                None => "sink-dropped n/a".to_string(),
             };
             let meta = if repaired > 0 || failed > 0 {
                 format!(", meta repairs {repaired}, failures {failed}")
@@ -644,17 +827,30 @@ fn main() -> Result<()> {
             };
 
             eprintln!(
-                "usm-client: {:.1} fps pushed, {:.1} decoded, {}, {:.1} displayed, \
-                 {:.2} Mbit/s, lost-frames {}, late {}, dup {}, bad {}{}{}{}{}{}",
+                "usm-client: {:.1} fps in {:.2} Mbit/s, {:.1} dec, {}, {:.1} submitted, \
+                 {}, {}, kf {}/{} req, lost {}, late {}, dup {}, bad {}, disc {}, push-fail {}",
                 report_frames as f64 / secs,
+                report_bytes as f64 * 8.0 / secs / 1e6,
                 decoded as f64 / secs,
                 converted,
                 displayed as f64 / secs,
-                report_bytes as f64 * 8.0 / secs / 1e6,
+                rendered,
+                sink_dropped,
+                keyframes,
+                kf_requests,
                 s.frames_dropped,
                 s.late_packets,
                 s.duplicate_packets,
                 s.malformed_packets,
+                disconts,
+                push_failed
+            );
+            eprintln!(
+                "usm-client: {}, {}, appsrc {} bufs {:.1} KiB, {}{}{}{}{}",
+                frame_gap,
+                push_time,
+                queue_buffers,
+                queue_bytes as f64 / 1024.0,
                 latency,
                 meta,
                 luma,
@@ -698,7 +894,7 @@ fn require_element(name: &str, hint: &str) -> Result<()> {
     }
 }
 
-fn make_socket(addr: SocketAddr, broadcast: bool) -> Result<Arc<UdpSocket>> {
+fn make_socket(addr: SocketAddr, broadcast: bool) -> Result<(Arc<UdpSocket>, SocketBuffers)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.set_recv_buffer_size(8 * 1024 * 1024)?;
@@ -708,7 +904,17 @@ fn make_socket(addr: SocketAddr, broadcast: bool) -> Result<Arc<UdpSocket>> {
     }
     socket.bind(&addr.into())?;
     socket.set_read_timeout(Some(Duration::from_millis(200)))?;
-    Ok(Arc::new(socket.into()))
+    let buffers = SocketBuffers {
+        recv: socket.recv_buffer_size().unwrap_or(0),
+        send: socket.send_buffer_size().unwrap_or(0),
+    };
+    Ok((Arc::new(socket.into()), buffers))
+}
+
+struct SocketBuffers {
+    recv: usize,
+    #[allow(dead_code)]
+    send: usize,
 }
 
 /// Broadcast a HELLO once a second until video starts flowing, so the sender
@@ -774,24 +980,25 @@ fn unix_us() -> u64 {
         .unwrap_or(0)
 }
 
-/// Push one complete frame into the decoder. Failures are reported but do not
-/// stop the receiver: the next frame may well succeed.
-fn push_frame(appsrc: &gst_app::AppSrc, data: &[u8], discont: bool, elapsed: Duration) {
+/// Push one complete frame into the decoder. Returns `false` if `appsrc`
+/// rejected it. Failures are reported but do not stop the receiver: the next
+/// frame may well succeed.
+fn push_frame(appsrc: &gst_app::AppSrc, data: &[u8], discont: bool, elapsed: Duration) -> bool {
     let Ok(mut buffer) = gst::Buffer::with_size(data.len()) else {
-        return;
+        return false;
     };
     {
         let Some(buf) = buffer.get_mut() else {
-            return;
+            return false;
         };
         let Ok(mut map) = buf.map_writable() else {
-            return;
+            return false;
         };
         map.copy_from_slice(data);
     }
     {
         let Some(buf) = buffer.get_mut() else {
-            return;
+            return false;
         };
         buf.set_pts(Some(gst::ClockTime::from_useconds(
             elapsed.as_micros() as u64
@@ -800,8 +1007,12 @@ fn push_frame(appsrc: &gst_app::AppSrc, data: &[u8], discont: bool, elapsed: Dur
             buf.set_flags(gst::BufferFlags::DISCONT);
         }
     }
-    if let Err(err) = appsrc.push_buffer(buffer) {
-        eprintln!("usm-client: could not push frame: {err}");
+    match appsrc.push_buffer(buffer) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("usm-client: could not push frame: {err}");
+            false
+        }
     }
 }
 

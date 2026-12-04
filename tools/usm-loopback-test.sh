@@ -101,12 +101,12 @@ echo
 echo "--- receiver statistics ---"
 grep "usm-client:" "$OUT/client.log" | tail -8
 
-LAST=$(grep "fps pushed" "$OUT/client.log" | tail -1)
-PUSHED=$(echo "$LAST" | sed -nE 's/.*: ([0-9.]+) fps pushed.*/\1/p')
-DECODED=$(echo "$LAST" | sed -nE 's/.*fps pushed, ([0-9.]+) decoded.*/\1/p')
-CONVERTED=$(echo "$LAST" | sed -nE 's/.* decoded, ([0-9.]+) converted.*/\1/p')
-DISPLAYED=$(echo "$LAST" | sed -nE 's/.* ([0-9.]+) displayed.*/\1/p')
-LOST=$(echo "$LAST" | sed -nE 's/.*lost-frames ([0-9]+).*/\1/p')
+LAST=$(grep "fps in " "$OUT/client.log" | tail -1)
+PUSHED=$(echo "$LAST" | sed -nE 's/.*: ([0-9.]+) fps in .*/\1/p')
+DECODED=$(echo "$LAST" | sed -nE 's/.*Mbit\/s, ([0-9.]+) dec,.*/\1/p')
+CONVERTED=$(echo "$LAST" | sed -nE 's/.* dec, ([0-9.]+) conv,.*/\1/p')
+DISPLAYED=$(echo "$LAST" | sed -nE 's/.* ([0-9.]+) submitted,.*/\1/p')
+LOST=$(echo "$LAST" | sed -nE 's/.* lost ([0-9]+),.*/\1/p')
 
 if [ -z "$LAST" ]; then
   fail "the receiver never printed a statistics line"

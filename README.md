@@ -25,8 +25,8 @@ Wayland ◄─ waylandsink ◄─ v4l2slh264dec ◄─ h264parse ◄─ appsrc �
 | 2 — receiver decode test | ✅ **passed** on the Chromebook — hardware decode confirmed |
 | 3 — sender capture + encode | ✅ implemented and measured on the Lenovo |
 | 4 — network transport | ✅ implemented, protocol unit-tested over lossy UDP |
-| 5 — full mirroring | 🔄 in progress — end-to-end test script ready, needs both machines |
-| 6 — optimisation | planned: capture rate, detile shader, latency measurement |
+| 5 — full mirroring | 🔄 in progress — both binaries instrumented; real Lenovo capture measurement pending |
+| 6 — optimisation | 🔄 in progress — sender drop/threading fixed; capture-rate work remains |
 | 7 — usability | planned: config file, auto-reconnect, fullscreen toggle |
 
 ### What is confirmed
@@ -35,8 +35,10 @@ Wayland ◄─ waylandsink ◄─ v4l2slh264dec ◄─ h264parse ◄─ appsrc �
   `video/x-raw(memory:DMABuf), drm-format=AR24, 1366×768`.
 - VCE encodes 768p60 at ~93 fps (FFmpeg) / 65 fps (full GStreamer path) with
   the application itself adding no measurable CPU over the raw pipeline.
-- The sender sustains 8 Mbit/s at 60 fps into a UDP stream, with 3% protocol
-  overhead and unit-tested loss/reorder/duplicate handling.
+- The sender sustains 8 Mbit/s at 60 fps into a UDP stream **with the
+  synthetic test source**, with 3% protocol overhead and unit-tested
+  loss/reorder/duplicate handling. Real desktop capture is variable-rate; see
+  the known limitation below.
 - The complete receive path works: 60 fps pushed through the reassembler,
   `h264parse` and a decoder, with zero frames lost over loopback.
 - Packet loss is handled as designed: incomplete frames are dropped, the gap
@@ -59,10 +61,24 @@ Wayland ◄─ waylandsink ◄─ v4l2slh264dec ◄─ h264parse ◄─ appsrc �
 
 ### Known limitation
 
-The portal + compositor capture stack on this laptop tops out at **~32 fps**,
-not 60. The portal's trace shows the compositor's screencopy taking 10–24 ms
-per frame plus the portal's 6 ms floor. Details and options:
-[docs/performance.md §4](docs/performance.md).
+The portal + compositor capture stack on this laptop averages **~32 fps**,
+not 60, and it is **variable-rate**: an idle desktop can produce very few
+frames while motion produces bursts. Synthetic `--test-source` is smooth
+because it is a constant 60 fps generator; it does not exercise PipeWire,
+the portal or the compositor. Details and the diagnostic procedure:
+[docs/performance.md §3.1 and §9](docs/performance.md).
+
+The latest sender also removes three failure modes that made the real stream
+worse than the capture rate alone would suggest: encoded frames are no longer
+silently dropped by the appsink, UDP sending runs on its own thread, and a
+dropped encoded frame now forces an IDR instead of corrupting the picture
+until the next GOP.
+
+> **Not yet validated on the Lenovo.** The instrumentation and the sender
+> changes compile and pass the protocol/receiver tests on the Chromebook, but
+> the real portal/VA-API path must be measured on the Lenovo. Use the commands
+> in [docs/performance.md §9](docs/performance.md) and compare
+> `--capture-only` with and without `--test-source`.
 
 ---
 
@@ -102,8 +118,11 @@ usm-host --peer 192.168.1.77 --bitrate 8000
 ```
 
 Without `--peer`, the sender waits for the client's `HELLO` broadcast and
-picks the peer up automatically. `usm-client` prints its statistics every two
-seconds; `usm-host` does the same.
+picks the peer up automatically. Both programs print a diagnostic block every
+`--stats-interval` seconds (default 2). The sender's block covers capture,
+conversion/encode, pipeline latency and transport; the receiver's covers
+transport, decode, submitted vs rendered frames, queue depth and keyframe
+recovery. See [docs/architecture.md §6](docs/architecture.md) for the fields.
 
 Two UDP ports are used: **47800** for discovery and control (`HELLO`,
 `HELLO-ACK`, keyframe requests) and **47801** for the video stream.
@@ -120,13 +139,18 @@ Useful flags:
 | `--bitrate <kbit/s>` | host | encoder bitrate (default 8000) |
 | `--gop <frames>` | host | keyframe interval (default 60) |
 | `--width/--height` | host | force a capture size (scaled on the GPU) |
+| `--encoder-framerate <fps>` | host | advertise a fixed rate to the encoder / pace file replay (default 0 = source, files 60) |
+| `--queue-buffers <n>` | host | bounded pre-encoder queue; oldest input frames are dropped first (default 2) |
+| `--keepalive-ms <ms>` | host | ask PipeWire for an idle keepalive frame every N ms (default 0 = off) |
+| `--no-dmabuf` | host | use shared memory instead of DMA-BUF |
+| `--stats-interval <s>` | both | seconds between diagnostic blocks (default 2) |
 | `--sink auto\|direct\|convert\|gl\|software\|fake` | client | display path (default `auto`; use `convert` on the Chromebook) |
-| `--fullscreen <bool>` | client | fullscreen window (default true) |
+| `--fullscreen` | client | request a fullscreen window (default true) |
 | `--decoder-device` | client | e.g. `/dev/video5` |
 | `--keyframe-interval-ms <ms>` | client | minimum gap between keyframe requests (default 250) |
 | `--test-source` | host | encode a test pattern instead of the desktop |
 | `--source-file <file>` | host | send a pre-encoded H.264 file (no portal, no encoder) |
-| `--capture-only` | host | measure the capture rate alone |
+| `--capture-only` | host | measure the capture rate alone (works with `--test-source`) |
 | `--dry-run` | client | reassemble and measure, no decoder |
 
 ---
@@ -150,6 +174,11 @@ On the Lenovo, once the receiver is running:
 Use `--test-source` first (no portal dialog to approve). Drop it to mirror
 the real desktop — then a human has to approve the XDG portal dialog.
 
+If the real desktop stutters while `--test-source` is smooth, run the
+sender-side comparison in [docs/performance.md §9](docs/performance.md); it
+separates PipeWire capture irregularity from encoder, queue and transport
+effects with the new per-stage statistics.
+
 ### What a good run looks like
 
 With the test pattern, the Chromebook must show the SMPTE colour bars and the
@@ -157,22 +186,46 @@ receiver must print, once per run:
 
 ```text
 usm-client: repaired decoder metadata: was 64x64, now 1366x768 ...
-usm-client: 60.0 fps pushed, 60.0 decoded, 60.0 converted, 60.0 displayed, ...
-           ..., decoded luma .../255 (min ..., max ...), converted luma ...
+usm-client: 60.0 fps in 7.90 Mbit/s, 60.0 dec, 60.0 conv, 60.0 submitted, 60.0 rendered, 0.0 sink-dropped, kf 2/1 req, lost 0, late 0, dup 0, bad 0, disc 0, push-fail 0
+usm-client: frame gap 16.7/15.9/19.4 ms, push 0.04/0.01/0.09 ms, appsrc 0 bufs 0.0 KiB, transport 0.4 ms (min 0.1, max 6.3), meta repairs 120, failures 0, decoded luma 96.0/255 (min 0, max 235)
 ```
 
-`decoded`, `converted` and `displayed` climbing together is the important
-part: it proves that frames are not only decoded but also converted and handed
-to the sink. The `luma` sample proves the picture is not black. Run the
-receiver by hand for the full diagnostics:
+`dec`, `submitted` and `rendered` climbing together is the important part: it
+proves frames are decoded, handed to the sink and actually presented by the
+sink. The luma sample proves the picture is not black. On the `convert` path
+`conv` must track `dec`; sinks without a `stats` property report
+`rendered`/`sink-dropped` as `n/a`.
+
+Run the receiver by hand for the full diagnostics:
 
 ```sh
 # On the Chromebook:
-./target/release/usm-client --sink convert --host <lenovo-ip> --stats-interval 2
+./target/release/usm-client --sink convert --host <lenovo-ip> --stats-interval 1
 
 # On the Lenovo:
-./target/release/usm-host --test-source --peer <chromebook-ip>
+./target/release/usm-host --test-source --peer <chromebook-ip> --stats-interval 1
 ```
+
+Then compare with real capture. The sender now prints capture intervals,
+per-stage rates, queue depth, outbox drops and effective socket buffers; the
+receiver prints frame gaps, `appsrc` depth, submitted vs rendered frames and
+keyframe requests. The interpretation table and the exact commands are in
+[docs/performance.md §9](docs/performance.md). In short:
+
+```sh
+# On the Lenovo, without the receiver:
+usm-host --capture-only --stats-interval 1
+usm-host --capture-only --test-source --stats-interval 1
+
+# Then the real stream:
+usm-host --peer <chromebook-ip> --stats-interval 1
+usm-host --peer <chromebook-ip> --no-dmabuf --stats-interval 1
+usm-host --peer <chromebook-ip> --encoder-framerate 60 --stats-interval 1
+```
+
+If `raw` is smooth with `--test-source` but irregular with the desktop, the
+limiter is the portal/compositor capture path, not the encoder or the
+network.
 
 If the window stays black, capture where the pixels stop:
 
@@ -223,12 +276,14 @@ cargo test                    # protocol unit tests + lossy UDP loopback test
 cargo build --release
 
 ./tools/test-probe-generation.sh   # regression test for the probe's stream generation
-./tools/usm-loopback-test.sh       # receive chain over the loopback interface
+./tools/usm-loopback-test.sh /tmp/stream.h264 fake
+                                   # receive chain over the loopback interface
 python3 tools/usm-sink.py 47801 10      # watch the sender's datagrams arrive
 python3 tools/usm-lossy-proxy.py        # insert loss/reordering in front of a client
 usm-host --test-source                  # no portal dialog needed
-usm-host --capture-only                 # capture rate only
-usm-host --source-file stream.h264      # send a pre-encoded file, no encoder needed
+usm-host --capture-only                 # capture rate only (real desktop)
+usm-host --capture-only --test-source   # capture rate only (synthetic reference)
+usm-host --source-file stream.h264      # replay a file at 60 fps, no encoder needed
 usm-client --sink software              # decode without a display
 cargo run --release --example meta_probe -- --meta 64x64 --caps 1366x768 \
                                         --layout 1408x768

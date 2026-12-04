@@ -2,7 +2,12 @@
 
 All numbers below were measured on the actual hardware unless marked
 *projected*. The sender figures come from the Lenovo; the receiver figures
-are still to be filled in by the Phase 2 probe on the Chromebook.
+come from the Chromebook.
+
+The most recent investigation separates **real PipeWire capture** from the
+**synthetic test source**. They are not interchangeable: the synthetic source
+is a constant-rate 60 fps generator, while the portal/compositor path is
+event-driven and variable-rate. See §3.1 and §9.
 
 ---
 
@@ -16,13 +21,14 @@ are still to be filled in by the Phase 2 probe on the Chromebook.
 | Capture path | DMA-BUF, no copy | `video/x-raw(memory:DMABuf)`, drm-format AR24 | ✅ confirmed |
 | Colour conversion | GPU | `vapostproc` (VA video processor) | ✅ confirmed |
 | Sender CPU | < 25% of one core | 22.6% of one core including test-pattern generation | ✅ |
-| Capture rate | 60 fps | **32 fps** (portal + compositor limit) | ❌ see §4 |
+| Synthetic capture | 60 fps constant | 60 fps constant | ✅ reference, not representative |
+| Real capture rate | 60 fps | **~32 fps average, variable** (portal + compositor limit) | ❌ see §4 |
 | Video bitrate | 8 Mbit/s | 7.94–8.07 Mbit/s | ✅ |
 | Receiver decode | hardware | `v4l2slh264dec` / MT8189, no software fallback | ✅ confirmed |
-| Receiver display | zero copy if possible | `videoconvert ! waylandsink`; direct DMA-BUF refused by `waylandsink` | ✅ see §7 |
+| Receiver display | zero copy if possible | `videoconvert ! waylandsink`; direct DMA-BUF refused by `waylandsink` | ✅ see §6a |
 | Receive path (software decoder) | lossless | 60.1 fps pushed → 60.1 fps decoded | ✅ |
 | Packet loss handling | drop + resync | incomplete frames dropped, extra IDRs requested and produced | ✅ |
-| Glass-to-glass | < 50 ms | not yet measurable (needs both machines) | ⏳ Phase 5 |
+| Glass-to-glass | < 50 ms | not yet measurable (needs both machines) | ⏳ |
 
 ---
 
@@ -67,32 +73,82 @@ capture is video/x-raw(memory:DMABuf), drm-format=(string)AR24,
 format=(string)DMA_DRM, width=1366, height=768
 ```
 
-Three counters are printed by `usm-host`:
+The sender now instruments each pad instead of printing three totals. For
+every stage it records buffers/s, inter-arrival time (avg/min/max), the gap
+between buffer PTS values, PTS moving backwards, and gaps longer than 50 ms:
 
-| Counter | Meaning |
+| Stage | Meaning |
 |---|---|
-| raw | buffers leaving `pipewiresrc` |
-| captured | buffers entering `vapostproc` |
-| encoded | frames leaving the encoder |
+| `raw` | buffers leaving `pipewiresrc` (real capture or `--test-source`) |
+| `conv-in` / `conv-out` | buffers entering and leaving `vapostproc` |
+| `enc-in` / `enc-out` | buffers entering and leaving `vah264enc` |
+| `pulled` | encoded access units pulled from the appsink |
+| `queue N/M` | pre-encoder queue depth and limit |
+| `queue-drops≈` | `raw - conv-in`, the input frames dropped before encoding |
 
-They are always equal, so **nothing is dropped inside the pipeline**. The
-limit is upstream of GStreamer.
+The old build printed `raw`, `captured` and `encoded` totals that were always
+equal. That equality only proved nothing was dropped inside a pipeline whose
+appsink used `drop=true`; it could not see frames the sink itself removed, and
+it hid the interval between frames completely. Equal totals are *not* evidence
+that capture is smooth.
+
+`--capture-only --stats-interval 1` runs this probe with no encoder, for both
+the desktop and the synthetic source, and is the first command to run when
+the real stream stutters.
+
+### 3.1 Why `--test-source` is smooth and the real desktop is not
+
+`--test-source` is a constant-rate 60 fps generator with perfectly regular
+timestamps. A real PipeWire screen capture is **event-driven and
+variable-rate**: the source advertises `framerate=0/1` and a high
+`max-framerate`, and produces a buffer when the compositor produces a frame.
+On an idle desktop that is legitimately very few frames; while dragging a
+window it can burst, then pause. The receiver cannot invent frames that were
+never captured.
+
+Four sender-side effects turned that irregularity into stalls and broken
+pictures:
+
+1. **`appsink drop=true` removed encoded frames silently.** H.264 is
+   predictive. Dropping one encoded P-frame breaks every following frame until
+   an IDR, but the receiver saw contiguous frame ids and therefore never sent
+   a keyframe request. This alone can turn a brief encoder hiccup into a
+   multi-second corrupted picture.
+2. **UDP send ran on the capture thread.** A full socket or a slow send
+   blocked the pull loop, which made the appsink drop more encoded frames.
+3. **Encoder rate control was sized for 30 fps.** With `0/1` input the VA-API
+   base encoder assumes 30 fps and passes `0/0` to the driver, so the CBR
+   frame budget did not match a 60 fps or bursty source.
+4. **DMA-BUF import/sync can stall** on the first frames or when the
+   compositor reallocates buffers. It shows up as a long `raw` inter-arrival
+   gap followed by a burst, not as a low encoder rate.
+
+The current sender addresses the first three directly:
+
+- the encoded appsink never drops (`drop=false`); backpressure is absorbed by
+  a bounded leaky queue **before** the encoder, where dropping an input frame
+  is reference-safe;
+- a dedicated sender thread drains a latest-frame outbox, so the capture loop
+  never performs socket I/O;
+- any encoded frame that is still replaced in the outbox triggers a
+  downstream force-key-unit event and gates predictive frames until the IDR
+  arrives;
+- `--encoder-framerate` lets the operator advertise the real rate to the
+  rate controller without forcing a `videorate` element into the capture
+  path.
+
+What remains is whether PipeWire itself delivers regular frames. That is what
+the `raw` line measures. If `raw` is low with large `dt`/`gaps` on the real
+desktop but 60 fps on `--test-source`, the bottleneck is the compositor or
+portal, not the encoder or the network.
 
 ---
 
 ## 4. The 32 fps capture ceiling
 
-The portal was re-run with verbose logging (`xdg-desktop-portal-hyprland
--v`) to find the cause. From its own trace:
-
-```
-[TRACE] [screencopy] set fps 120, frame took 10.61ms, ms till next refresh -2.28
-[TRACE] [screencopy] set fps 120, frame took 22.38ms, ms till next refresh -14.05
-```
-
-Measured inter-frame interval of the produced frames: **average 31.05 ms,
-minimum 9.7 ms, maximum 47.4 ms → 32.2 fps**.
-
+The first measurement of the portal was an average of **32.2 fps** over an
+active desktop (inter-frame 9.7–47.4 ms). That is an average, not a promise:
+an idle desktop can be far below it and a burst can temporarily exceed it.
 The portal paces itself with
 
 ```
@@ -101,7 +157,13 @@ delay = clamp(1000/framerate - frame_took - 1, 6, 1000)
 
 so the cycle is `copy_time + at least 6 ms`. The compositor's screencopy
 takes 10–24 ms (one or two 89.5 Hz refreshes), which puts the floor at
-17–30 ms per frame, i.e. 33–58 fps, with an observed average of 32 fps.
+17–30 ms per frame, i.e. 33–58 fps. The portal trace shows the missed
+deadline directly:
+
+```
+[TRACE] [screencopy] set fps 120, frame took 10.61ms, ms till next refresh -2.28
+[TRACE] [screencopy] set fps 120, frame took 22.38ms, ms till next refresh -14.05
+```
 
 The portal targets 120 fps; the compositor cannot deliver it.
 
@@ -154,6 +216,14 @@ comfortable; jitter is the risk on 2.4 GHz.
 The loss test is the important one: it proves the recovery path works, not
 just the happy path. With 2 % loss roughly one frame in seven is
 incomplete, and the sender's IDR rate rises exactly as needed to resync.
+
+The reworked sender was also replayed end to end on the Chromebook with
+`--source-file` (1280×768@60, hardware decode into `--sink fake`): steady
+60.0 fps received, decoded, submitted and rendered, 0 lost/late/duplicate/
+malformed, `appsrc` depth 0, frame gap 16.7/16.1/17.2 ms (avg/min/max), and
+transport 0.2 ms (max 0.6 ms). This does not exercise the Lenovo portal or
+encoder; it validates the transport, reassembly, file pacing and receiver
+instrumentation.
 
 ### What packet loss costs, and why
 
@@ -312,9 +382,22 @@ are unverified, so they are measured, not assumed.
 | `usm-host` | < 40 MiB RSS (PipeWire, GStreamer, VA) |
 | `usm-client` | < 60 MiB RSS (GStreamer, V4L2 buffers, decoder) |
 | Protocol state | one frame buffer + one spare (≈ 2 × 200 kB) |
-| Socket buffers | 4 MiB send (host), 8 MiB receive (client) |
+| Socket buffers | 4 MiB send (host), 8 MiB receive (client) **requested** |
 
-Not yet measured — fill in after the receiver exists.
+The effective socket buffers are much smaller on a stock kernel. Both
+binaries ask for more than `net.core.wmem_max`/`rmem_max` allow, and Linux
+silently clamps the request. Measured on this Chromebook:
+
+```
+net.core.rmem_max = 212992
+setsockopt(SO_RCVBUF, 8 MiB) -> 425984 bytes (416 KiB)
+setsockopt(SO_SNDBUF, 4 MiB) -> 425984 bytes (416 KiB)
+```
+
+At 8 Mbit/s that is tens of milliseconds of queueing, not seconds. Both
+programs now print the effective size at startup. Raising the sysctls is a
+system-wide change and is not required for the mirror to work; it only gives
+the transport more slack during an IDR burst.
 
 ---
 
@@ -330,8 +413,12 @@ gst-launch-1.0 -q videotestsrc num-buffers=360 ! \
 # CPU of the whole sender
 time usm-host --test-source --peer 127.0.0.1:47800
 
-# capture rate alone
-usm-host --capture-only
+# capture rate alone, real desktop vs synthetic
+usm-host --capture-only --stats-interval 1
+usm-host --capture-only --test-source --stats-interval 1
+
+# replay a recorded stream without a portal or encoder
+usm-host --source-file stream.h264 --peer <chromebook-ip>
 
 # datagram flow
 python3 tools/usm-sink.py 47801 10
@@ -344,3 +431,65 @@ python3 tools/usm-lossy-proxy.py --listen 127.0.0.1:47802 \
 kill $(pgrep -f xdg-desktop-portal-hyprland)
 setsid /usr/lib/xdg-desktop-portal-hyprland -v > /tmp/portal.log 2>&1 &
 ```
+
+---
+
+## 9. Diagnosing the real-capture stutter
+
+The synthetic source and the real desktop must be measured separately; only
+the real one exercises PipeWire, the portal and the compositor.
+
+On the **Lenovo**, with the Chromebook receiver running (or without, for the
+capture-only runs):
+
+```sh
+# 1. Is PipeWire itself irregular?
+usm-host --capture-only --stats-interval 1 2>&1 | tee /tmp/usm-capture-real.log
+
+# 2. Is the synthetic reference regular? (no portal, no encoder)
+usm-host --capture-only --test-source --stats-interval 1 2>&1 | \
+  tee /tmp/usm-capture-test.log
+
+# 3. Full real path, default settings
+usm-host --peer <chromebook-ip> --stats-interval 1 2>&1 | tee /tmp/usm-host-real.log
+
+# 4. Rule out DMA-BUF import/sync
+usm-host --peer <chromebook-ip> --no-dmabuf --stats-interval 1 2>&1 | \
+  tee /tmp/usm-host-shm.log
+
+# 5. Give VA-API a real frame rate
+usm-host --peer <chromebook-ip> --encoder-framerate 60 --stats-interval 1 2>&1 | \
+  tee /tmp/usm-host-fps60.log
+
+# 6. Shrink the input queue and ask PipeWire for keepalives
+usm-host --peer <chromebook-ip> --queue-buffers 4 --keepalive-ms 1000 \
+  --stats-interval 1 2>&1 | tee /tmp/usm-host-keepalive.log
+```
+
+On the **Chromebook**, while moving windows, scrolling and playing video:
+
+```sh
+usm-client --sink convert --host <lenovo-ip> --stats-interval 1 2>&1 | \
+  tee /tmp/usm-client.log
+```
+
+Interpretation:
+
+- `raw` 60 fps on `--test-source` but low/spiky on the real desktop:
+  PipeWire/compositor delivery is the limiter. The mirror can only be as
+  smooth as `raw`; forcing 60 fps with `videorate` only duplicates frames.
+- `raw` fine but `conv-in`/`enc-in` low and the queue at its limit: encoding
+  is behind; input drops are safe but `--queue-buffers` and `--encoder-framerate`
+  change the behaviour.
+- `sent` and `pulled` track `enc-out`, but `outbox drops` grows: the network
+  or sender thread is behind.
+- Receiver `lost`/`disc` grows around motion: the Wi-Fi link is dropping
+  bursts; expect an IDR request and a brief recovery.
+- Receiver `submitted` high but `rendered` low: the compositor/sink is
+  dropping; try `--sink direct`, `--sink gl` or reduce resolution.
+- `appsrc N bufs` grows: the decoder or display is behind, not the network.
+
+None of these numbers, by themselves, prove end-to-end smoothness. The
+acceptance test remains the optical one (phone filming both screens), because
+a frame can be received, decoded and “submitted” without the compositor ever
+presenting it.

@@ -147,7 +147,9 @@ sends keyframe requests.
   `appsrc` when every fragment has arrived, so the decoder never sees a
   truncated access unit and never shows tearing artefacts.
 - **Bounded memory.** One frame buffer plus one spare, reused. The socket
-  receive buffer is 8 MiB; the frame size is capped at 8 MiB.
+  receive buffer is *requested* at 8 MiB (the kernel clamps it to
+  `net.core.rmem_max`, typically 416 KiB on a stock install); the frame size
+  is capped at 8 MiB.
 - **Loss recovery.** The receiver detects a frame-id gap and sends a
   keyframe request; the sender answers with a GStreamer force-key-unit event
   on the encoder, so recovery takes one frame, not one GOP. The request rate
@@ -209,6 +211,15 @@ Settings:
 | target-usage | 7 | lowest latency encoding mode |
 | B-frames | none | no reordering delay |
 | `h264parse config-interval` | -1 | repeat SPS/PPS before every IDR |
+| framerate | source (0/1) by default | `--encoder-framerate N` advertises a fixed rate |
+
+PipeWire is event-driven and negotiates `framerate=0/1`: it produces a new
+frame when the compositor produces one. That is legitimate variable-rate
+capture, but it also means an idle desktop can send very few frames. The
+encoder inherits the same rate, and the VA-API base encoder assumes 30 fps
+when it sees 0/1, so its CBR bit budget is sized for 30 fps. Use
+`--encoder-framerate 60` only when the capture stack can actually sustain
+60 fps; forcing the *caps* alone does not make the compositor produce frames.
 
 The encoder output is `video/x-h264, stream-format=byte-stream,
 alignment=au`, profile High, level 4.2, 1366×768.
@@ -216,10 +227,40 @@ alignment=au`, profile High, level 4.2, 1366×768.
 ### 4.3 Transport
 
 The encoded frame is copied out of the appsink once (a few tens of kB) and
-split into 1200-byte datagrams. The packetiser reuses one scratch buffer, so
-there is no per-packet allocation.
+handed to a dedicated sender thread through a **latest-frame outbox**. The
+packetiser reuses one scratch buffer, so there is no per-packet allocation.
 
-The socket send buffer is 4 MiB so that a 100 kB IDR burst does not overflow.
+Two rules keep the H.264 reference chain intact:
+
+- **The encoded appsink never drops.** Its `max-buffers=2` queue applies
+  backpressure instead. The original `drop=true` policy silently removed
+  encoded frames; the receiver saw no frame-id gap and therefore never asked
+  for a keyframe, so the picture stayed broken for up to a GOP.
+- **Input frames are dropped before the encoder.** A bounded `queue
+  leaky=downstream max-size-buffers=N` (`--queue-buffers`, default 2) sits in
+  front of `vapostproc`. Dropping a raw input frame is safe: the encoder has
+  not referenced it yet.
+
+The outbox holds only the newest encoded frame. If the sender thread is still
+busy when a newer frame arrives, the older encoded frame is discarded. That is
+a reference-chain break, so the main loop immediately requests a downstream
+force-key-unit event from the encoder and refuses to send predictive frames
+until the IDR arrives (`waiting_for_key`). A keyframe request from the
+receiver takes the same path. The receiver's requests are bounded by
+`--keyframe-interval-ms`.
+
+The socket send buffer is requested at 4 MiB so that a 100 kB IDR burst does
+not overflow. On a default Linux install the kernel clamps it:
+`net.core.wmem_max=212992` yields an actual `SO_SNDBUF` of **416 KiB**. The
+sender logs the effective size; raising `net.core.wmem_max`/`rmem_max` (or
+using a larger `SO_SNDBUF` in a privileged context) is the only way to get
+more.
+
+In `--source-file` mode the elementary stream has no reliable timestamps and
+there is no encoder to ask for an IDR. The main loop therefore paces access
+units at `--encoder-framerate` (default 60), replays the file unchanged and
+ignores keyframe requests; the receiver recovers at the next IDR present in
+the recording.
 
 ### 4.4 Discovery
 
@@ -236,9 +277,12 @@ has to send one more `HELLO`.
 
 ### 5.1 Decode
 
-`appsrc` (live, leaky, 8 MiB) → `h264parse` → `v4l2slh264dec`, which drives
-the MT8189 `mtk-vcodec-dec` stateless decoder in `/dev/video5`. The decoder
-expects parsed H.264 slices (`S264`) and produces DMA-BUF frames.
+`appsrc` (live, 8 MiB, `leaky-type=downstream`) → `h264parse` →
+`v4l2slh264dec`, which drives the MT8189 `mtk-vcodec-dec` stateless decoder
+in `/dev/video5`. The decoder expects parsed H.264 slices (`S264`) and
+produces DMA-BUF frames. The leaky queue bounds memory if the decoder ever
+falls behind; the receiver reports its depth (`appsrc N bufs`) so a stalled
+decoder is visible instead of guessed at.
 
 **Measured on the Chromebook:** hardware decode works and no software decoder
 appears in the pipeline. The decoder's output format is `NV12_16L32S`,
@@ -261,8 +305,8 @@ the window stays black at full frame rate. `usm-client` rebuilds the metadata
 on the decoder's src pad from the 64-aligned caps layout (visible size
 1366×768, driver strides/offsets), before `videoconvert` or the sink can map
 it. The repair is logged once, and `--stats-interval 2` reports decoded,
-converted and displayed frames plus a luma sample, so a black picture is
-distinguishable from a delivery problem.
+converted, submitted and actually rendered frames plus a luma sample, so a
+black picture is distinguishable from a delivery problem.
 
 ### 5.2 Display — decided by the Phase 2 probe
 
@@ -331,23 +375,64 @@ is presented as soon as it is decoded, without waiting for a media clock.
 
 ## 6. Statistics
 
-Both binaries print a line every two seconds to stderr.
+Both binaries print a block every `--stats-interval` seconds (default 2) to
+stderr. The lines are designed to be pasted into a bug report: every number
+exists to answer “which stage lost the frame and why”.
 
-Sender: encoded fps, captured fps, raw capture fps, bitrate, frames sent,
-bytes sent, IDR count, and the delay the frames waited inside the capture +
-encode pipeline.
+### Sender
 
-Receiver: pushed fps, decoded fps, converted fps (on the convert path),
-displayed fps, bitrate, dropped frames, late packets, duplicate packets,
-malformed packets, metadata repairs/failures, luma samples of the decoder and
-converter output, and the in-band transport latency (minimum, average,
-maximum).
+The sender prints four lines:
 
-The three capture counters exist because the portal turned out to be the
-limiting stage on the sender: `raw` counts buffers leaving `pipewiresrc`,
-`captured` counts buffers entering the colour converter, `encoded` counts
-frames leaving the encoder. Equal values mean nothing is being dropped
-inside the pipeline.
+1. **Capture**: `raw` fps and KiB/s, the inter-arrival `dt` (avg/min/max),
+   the PTS gap between buffers, PTS going backwards, and the number of gaps
+   longer than 50 ms. This is the stage that distinguishes event-driven
+   PipeWire capture from a genuinely slow encoder.
+2. **Pipeline**: `conv-in`, `conv-out`, `enc-in`, `enc-out` fps, the frames
+   actually pulled from the appsink, the pre-encoder queue depth/max and the
+   estimated input drops (`raw - conv-in`).
+3. **Latency**: capture PTS → pull, avg/min/max. It is only populated when
+   the buffer PTS shares the system-clock domain.
+4. **Transport**: sent fps and Mbit/s, packets per frame, cumulative frames
+   and bytes, IDR rate and total, outbox drops (and how many were keyframes),
+   frames dropped because no peer is known, input frames skipped while
+   waiting for an IDR, send errors, pull → socket time (avg/min/max), and the
+   effective `SO_SNDBUF`.
+
+`--capture-only` prints the first two capture stages without encoding, for
+both the real portal and `--test-source`.
+
+### Receiver
+
+The receiver prints two lines:
+
+1. **Rates**: frames received and Mbit/s, decoded, converted (convert path),
+   submitted to the sink, actually rendered by `waylandsink`, sink-dropped,
+   keyframes received/requested, reassembler losses/late/duplicate/malformed,
+   frames marked `DISCONT`, and `appsrc` push failures.
+2. **Timing and health**: inter-arrival gap of complete frames
+   (avg/min/max), time spent in `appsrc.push_buffer`, `appsrc` queue depth in
+   buffers and KiB, in-band transport latency, metadata repairs/failures,
+   and luma samples of decoder and converter output.
+
+`submitted` comes from a pad probe and only proves a buffer reached the sink.
+`rendered` comes from the sink's `stats` property (`waylandsink` and
+`fakesink` both expose one) and is the number the sink actually presented;
+compare the two to tell “the pipeline stopped” from “the sink dropped it”.
+Likewise, a growing `appsrc` queue means transport is fine and the decoder is
+behind.
+
+### Reading a bad run
+
+| Symptom | Meaning |
+|---|---|
+| `raw` fps low, `dt` spread out, `gaps>50ms` high in real capture | PipeWire is producing frames irregularly (idle desktop or compositor) |
+| `raw` fine but `conv-in` low, queue at max | the encoder is behind; input frames are being dropped safely |
+| `raw - conv-in` much larger than `queue-drops≈` | drops happen somewhere else; inspect `GST_DEBUG=3` |
+| `sent` low, `outbox drops` high | the network thread or socket is the bottleneck |
+| `outbox drops (key N)` grows | reference chain was broken and an IDR was requested |
+| receiver `lost`/`disc` grows | gaps in transport; keyframe requests should follow |
+| `submitted` > `rendered` | the sink/compositor is dropping buffers |
+| `appsrc N bufs` stays non-zero | the decoder is falling behind the network |
 
 ---
 
@@ -357,9 +442,10 @@ inside the pipeline.
 |---|---|
 | Portal denied | `usm-host` exits with the portal error message |
 | Missing GStreamer plugin | explicit error naming the package to install |
-| No client | sender waits for a `HELLO` for 120 s, then exits |
+| No client | sender waits for a `HELLO` for 120 s, then exits (live capture); file replay exits at EOS |
 | Client restarts | sender keeps the last known peer; the client re-sends `HELLO` |
 | Packet loss | incomplete frame dropped, keyframe requested |
+| Encoded frame dropped by the outbox | IDR requested, predictive frames gated until it arrives |
 | Decoder error | pipeline bus error is reported with the GStreamer debug string |
 | No video for 3 s | client resumes `HELLO` broadcasts |
 
@@ -368,12 +454,12 @@ inside the pipeline.
 | Test | Result |
 |---|---|
 | Protocol unit tests | 9/9 pass |
-| Lossy UDP loopback (2 % loss, duplication, reordering) | pass |
+| Lossy UDP loopback (2 % loss, duplication, reordering) | pass, with correct intact-frame accounting |
 | Sender → UDP → reassembler, 60 fps at 8 Mbit/s | 60 fps pushed, 0 frames lost |
 | Lossy relay (2 % loss) | frames dropped as intended, keyframe requested, extra IDRs produced by the sender |
 | Sender → UDP → reassembler → `h264parse` → `openh264dec` | 60 fps pushed, **60 fps decoded** |
 | Portal capture | DMA-BUF, AR24, 1366×768 |
-| MT8189 hardware decode and MM21 display | **not yet tested — needs the Chromebook** |
+| MT8189 hardware decode and MM21 display | **passed** on the Chromebook (Phase 2) |
 
 ---
 
