@@ -292,3 +292,4 @@ cargo run --release --example meta_probe -- --meta 64x64 --caps 1366x768 \
                                         --layout 1408x768
                                         # reproduce the stale-metadata bug
 ```
+
