@@ -151,6 +151,9 @@ Useful flags:
 | `--test-source` | host | encode a test pattern instead of the desktop |
 | `--source-file <file>` | host | send a pre-encoded H.264 file (no portal, no encoder) |
 | `--capture-only` | host | measure the capture rate alone (works with `--test-source`) |
+| `--native-timestamps` | host | capture-only: keep PipeWire's PTS instead of replacing it with arrival time |
+| `--trace-buffers <n>` | host | capture-only: print PTS/duration/flags/arrival for the first N raw buffers |
+| `--request-framerate <fps>` | host | capture-only: negotiate a fixed framerate on the PipeWire source (0 = source's `0/1`) |
 | `--dry-run` | client | reassemble and measure, no decoder |
 
 ---

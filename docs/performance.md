@@ -85,6 +85,7 @@ between buffer PTS values, PTS moving backwards, and gaps longer than 50 ms:
 | `pulled` | encoded access units pulled from the appsink |
 | `queue N/M` | pre-encoder queue depth and limit |
 | `queue-drops≈` | `raw - conv-in`, the input frames dropped before encoding |
+| `timing` | capture-only: wall arrival vs native PTS, drift span, duration, flags, memory |
 
 The old build printed `raw`, `captured` and `encoded` totals that were always
 equal. That equality only proved nothing was dropped inside a pipeline whose
@@ -440,28 +441,42 @@ The synthetic source and the real desktop must be measured separately; only
 the real one exercises PipeWire, the portal and the compositor.
 
 On the **Lenovo**, with the Chromebook receiver running (or without, for the
-capture-only runs):
+capture-only runs). Run these in order; the capture-only probes have no
+encoder, no network and no application pull loop, so they measure the source
+alone.
 
 ```sh
-# 1. Is PipeWire itself irregular?
-usm-host --capture-only --stats-interval 1 2>&1 | tee /tmp/usm-capture-real.log
+# 1. Synthetic reference: no portal, no encoder.
+#    Expect raw 60.0 fps and a near-zero drift span.
+usm-host --capture-only --test-source --stats-interval 1 \
+  --trace-buffers 5 2>&1 | tee /tmp/usm-capture-test.log
 
-# 2. Is the synthetic reference regular? (no portal, no encoder)
-usm-host --capture-only --test-source --stats-interval 1 2>&1 | \
-  tee /tmp/usm-capture-test.log
+# 2. Real desktop with the default do-timestamp=true. This is the same
+#    measurement as before: raw is the app-visible dequeue rate.
+usm-host --capture-only --stats-interval 1 --trace-buffers 20 2>&1 | \
+  tee /tmp/usm-capture-real.log
 
-# 3. Full real path, default settings
+# 3. Real desktop with PipeWire's own PTS. Compare `arr` (wall clock) with
+#    `pts` (source timestamps) and the drift span. This is the test that
+#    separates a bursty dequeue from a bursty source.
+usm-host --capture-only --native-timestamps --stats-interval 1 \
+  --trace-buffers 40 2>&1 | tee /tmp/usm-capture-native.log
+
+# 4. Does asking the source for a fixed 60 fps change delivery?
+usm-host --capture-only --native-timestamps --request-framerate 60 \
+  --stats-interval 1 2>&1 | tee /tmp/usm-capture-fps60.log
+
+# 5. Rule out DMA-BUF import/sync: same capture over shared memory.
+usm-host --capture-only --native-timestamps --no-dmabuf --stats-interval 1 \
+  2>&1 | tee /tmp/usm-capture-shm.log
+
+# 6. Full real path, default settings. `appsink pull-block` is the only place
+#    the application itself waits for the pipeline.
 usm-host --peer <chromebook-ip> --stats-interval 1 2>&1 | tee /tmp/usm-host-real.log
 
-# 4. Rule out DMA-BUF import/sync
-usm-host --peer <chromebook-ip> --no-dmabuf --stats-interval 1 2>&1 | \
-  tee /tmp/usm-host-shm.log
-
-# 5. Give VA-API a real frame rate
+# 7. Give VA-API a real frame rate and test the pre-encoder queue.
 usm-host --peer <chromebook-ip> --encoder-framerate 60 --stats-interval 1 2>&1 | \
   tee /tmp/usm-host-fps60.log
-
-# 6. Shrink the input queue and ask PipeWire for keepalives
 usm-host --peer <chromebook-ip> --queue-buffers 4 --keepalive-ms 1000 \
   --stats-interval 1 2>&1 | tee /tmp/usm-host-keepalive.log
 ```
@@ -473,14 +488,51 @@ usm-client --sink convert --host <lenovo-ip> --stats-interval 1 2>&1 | \
   tee /tmp/usm-client.log
 ```
 
+Each capture-only interval prints two lines:
+
+```
+capture-only raw 40.9 fps [24.8/17.1/44.8 ms], conv-in ..., queue-drops≈0
+capture-only timing n=82 arr 24.4/3.1/61.0 ms, <5ms 12 | pts 16.7/16.7/16.7 ms
+  (eq 0, back 0, none 0) | drift -4.0..+1.0 ms span 5.0 | dur 16.7/16.7/16.7 ms
+  (none 0, zero 0) | flags 0, off-jumps 0, dmabuf 82/82, multi-mem 0
+```
+
 Interpretation:
 
-- `raw` 60 fps on `--test-source` but low/spiky on the real desktop:
+- **The probe has no application pull loop.** It is
+  `pipewiresrc ! capsfilter ! queue ! vapostproc ! fakesink sync=false`.
+  An irregular `raw` line here cannot be caused by the encoder, the UDP
+  sender, or the appsink pull loop. It is either PipeWire/compositor
+  production or the GStreamer streaming thread's dequeue.
+- **`arr` vs `pts` separates those two.** With `--native-timestamps`,
+  `arr` is wall-clock delivery and `pts` is PipeWire's own timestamp:
+  - both irregular, drift span small: PipeWire/compositor genuinely produces
+    frames irregularly; the app is not delaying them;
+  - `pts` steady at ~16.7 ms while `arr` is spiky and the drift span grows:
+    the source timestamped regular frames but the GStreamer thread dequeued
+    them late or in bursts (scheduling, or buffering inside pipewiresrc/PipeWire);
+  - `none` grows instead of `pts`: PipeWire supplied no timestamps at all, so
+    only arrival can be measured. Add `GST_DEBUG=pipewiresrc:5,basesrc:5` and
+    compare the `spa_buffer` PTS in that log with the negotiated caps.
+- **`dur`, `eq`, `none`, `zero`.** A fixed ~16.7 ms duration means the source
+  advertised 60 fps; a duration of `0` or `none` means it did not. `eq` counts
+  repeated PTS, which is what `resend-last`/keepalive produces; `none` counts
+  buffers without a timestamp.
+- **`flags`, `off-jumps`, `dmabuf`.** Discontinuity flags on every buffer, or
+  a jumping `off` sequence, point at buffer reuse/hand-off problems.
+  `dmabuf N/N` confirms the listed memory type; run step 5 if you suspect
+  import stalls.
+- **`--request-framerate 60` only changes caps.** If `raw` and `pts` are
+  unchanged, the portal/compositor is ignoring or rejecting the request.
+- **`raw` 60 fps on `--test-source` but low/spiky on the real desktop:**
   PipeWire/compositor delivery is the limiter. The mirror can only be as
   smooth as `raw`; forcing 60 fps with `videorate` only duplicates frames.
-- `raw` fine but `conv-in`/`enc-in` low and the queue at its limit: encoding
-  is behind; input drops are safe but `--queue-buffers` and `--encoder-framerate`
-  change the behaviour.
+- **`raw` fine but `conv-in`/`enc-in` low and the queue at its limit:**
+  encoding is behind; input drops are safe but `--queue-buffers` and
+  `--encoder-framerate` change the behaviour.
+- **Full mode `appsink pull-block`** measures how long the application waits
+  for an encoded frame. It does not gate capture unless `queue-drops` starts
+  growing; the capture thread is decoupled by the leaky pre-encoder queue.
 - `sent` and `pulled` track `enc-out`, but `outbox drops` grows: the network
   or sender thread is behind.
 - Receiver `lost`/`disc` grows around motion: the Wi-Fi link is dropping

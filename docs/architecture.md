@@ -198,6 +198,18 @@ No CPU copy happens between the compositor and the encoder.
 If DMA-BUF negotiation fails the host automatically rebuilds the pipeline with
 `memory:SystemMemory` and says so. `--no-dmabuf` forces that path.
 
+`--capture-only` measures the source with no encoder or network. It records
+the wall-clock arrival separately from the buffer timestamp.
+`pipewiresrc do-timestamp=true` (the production default) replaces PipeWire's
+PTS with the arrival time, which hides native timestamps;
+`--capture-only --native-timestamps` keeps them so `arr` (wall clock) and
+`pts` (source) can be compared. A growing drift span between the two means
+the source produced regular frames but the application dequeued them late or
+in bursts; matching irregular `arr` and `pts` means the compositor itself is
+irregular. `--trace-buffers N` prints the first N buffers with PTS, duration,
+flags, offset and memory type, and `--request-framerate N` tests whether a
+fixed-rate caps request changes delivery.
+
 ### 4.2 Conversion and encoding
 
 `vapostproc` converts AR24 → NV12 in the GPU, `vah264enc` encodes in the GPU.

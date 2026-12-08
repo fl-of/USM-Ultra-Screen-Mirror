@@ -231,6 +231,418 @@ pub fn gap_text(snapshot: &Snapshot) -> String {
     )
 }
 
+/// One raw buffer as seen by the pad probe.
+///
+/// The probe captures the wall-clock arrival separately from the buffer's own
+/// timestamps. With `pipewiresrc do-timestamp=true` the PTS is replaced with
+/// that same arrival time, which hides whether PipeWire produced the frame
+/// regularly; with `do-timestamp=false` the PTS is PipeWire's native timestamp
+/// and the two can be compared.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BufferInfo {
+    pub pts: Option<u64>,
+    pub dts: Option<u64>,
+    pub duration: Option<u64>,
+    pub flags: u32,
+    pub offset: Option<u64>,
+    pub offset_end: Option<u64>,
+    pub size: usize,
+    pub n_memory: usize,
+    pub dmabuf: bool,
+}
+
+/// Detailed timing for the raw capture pad.
+///
+/// `Stage` already records arrival intervals and PTS gaps, but it cannot say
+/// whether the timestamp clock and the wall clock advance together. If the
+/// source timestamps every 16.7 ms while the buffers arrive in bursts, the
+/// drift between the two grows and then snaps back: the source is fine and
+/// the dequeue is bursty. If both are irregular, PipeWire itself is producing
+/// irregular frames.
+pub struct Timing {
+    inner: Mutex<TimingInner>,
+}
+
+#[derive(Default)]
+struct TimingInner {
+    start: Option<Instant>,
+    trace_remaining: u64,
+
+    count: u64,
+
+    first_arrival: Option<Instant>,
+    first_pts: Option<u64>,
+
+    last_arrival: Option<Instant>,
+    last_pts: Option<u64>,
+    last_offset: Option<u64>,
+
+    arrival_sum_us: u64,
+    arrival_min_us: u64,
+    arrival_max_us: u64,
+    arrival_samples: u64,
+    tight_arrivals: u64,
+
+    pts_sum_us: u64,
+    pts_min_us: u64,
+    pts_max_us: u64,
+    pts_samples: u64,
+    pts_equal: u64,
+    backwards: u64,
+    no_pts: u64,
+
+    drift_min_us: i64,
+    drift_max_us: i64,
+    drift_samples: u64,
+
+    dur_sum_us: u64,
+    dur_min_us: u64,
+    dur_max_us: u64,
+    dur_samples: u64,
+    dur_none: u64,
+    dur_zero: u64,
+
+    flags_nonzero: u64,
+    offset_changes: u64,
+
+    dmabuf: u64,
+    multi_memory: u64,
+}
+
+/// A per-interval view of the raw capture timing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimingSnapshot {
+    pub count: u64,
+
+    pub arrival_samples: u64,
+    pub arrival_avg_ms: f64,
+    pub arrival_min_ms: f64,
+    pub arrival_max_ms: f64,
+    pub tight_arrivals: u64,
+
+    pub pts_samples: u64,
+    pub pts_avg_ms: f64,
+    pub pts_min_ms: f64,
+    pub pts_max_ms: f64,
+    pub pts_equal: u64,
+    pub backwards: u64,
+    pub no_pts: u64,
+
+    pub drift_samples: u64,
+    pub drift_min_ms: f64,
+    pub drift_max_ms: f64,
+
+    pub dur_samples: u64,
+    pub dur_avg_ms: f64,
+    pub dur_min_ms: f64,
+    pub dur_max_ms: f64,
+    pub dur_none: u64,
+    pub dur_zero: u64,
+
+    pub flags_nonzero: u64,
+    pub offset_changes: u64,
+    pub dmabuf: u64,
+    pub multi_memory: u64,
+}
+
+impl Timing {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(TimingInner::default()),
+        }
+    }
+
+    /// Print the next `n` buffers with their full timing metadata.
+    pub fn set_trace(&self, n: u64) {
+        self.inner.lock().unwrap().trace_remaining = n;
+    }
+
+    pub fn record(&self, info: BufferInfo) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+
+        if inner.start.is_none() {
+            inner.start = Some(now);
+        }
+        inner.count += 1;
+        if info.dmabuf {
+            inner.dmabuf += 1;
+        }
+        if info.n_memory > 1 {
+            inner.multi_memory += 1;
+        }
+        if info.flags != 0 {
+            inner.flags_nonzero += 1;
+        }
+
+        let arrival_gap_us = inner
+            .last_arrival
+            .map(|previous| now.duration_since(previous).as_micros() as u64);
+        if let Some(us) = arrival_gap_us {
+            inner.arrival_sum_us += us;
+            inner.arrival_samples += 1;
+            if inner.arrival_min_us == 0 || us < inner.arrival_min_us {
+                inner.arrival_min_us = us;
+            }
+            if us > inner.arrival_max_us {
+                inner.arrival_max_us = us;
+            }
+            if us < 5_000 {
+                inner.tight_arrivals += 1;
+            }
+        }
+        inner.last_arrival = Some(now);
+
+        let mut pts_gap_us = None;
+        let mut drift_us = None;
+        match info.pts {
+            None => inner.no_pts += 1,
+            Some(pts) => {
+                if inner.first_pts.is_none() {
+                    inner.first_pts = Some(pts);
+                    inner.first_arrival = Some(now);
+                }
+                if let Some(previous) = inner.last_pts {
+                    if pts < previous {
+                        inner.backwards += 1;
+                    } else if pts == previous {
+                        inner.pts_equal += 1;
+                    } else {
+                        let us = (pts - previous) / 1_000;
+                        pts_gap_us = Some(us);
+                        inner.pts_sum_us += us;
+                        inner.pts_samples += 1;
+                        if inner.pts_min_us == 0 || us < inner.pts_min_us {
+                            inner.pts_min_us = us;
+                        }
+                        if us > inner.pts_max_us {
+                            inner.pts_max_us = us;
+                        }
+                    }
+                }
+                inner.last_pts = Some(pts);
+
+                if let (Some(first_pts), Some(first_arrival)) =
+                    (inner.first_pts, inner.first_arrival)
+                {
+                    // PTS is nanoseconds, the wall delta is microseconds.
+                    let pts_delta_us = ((pts as i128 - first_pts as i128) / 1_000) as i64;
+                    let wall_delta_us = now.duration_since(first_arrival).as_micros() as i64;
+                    let drift = pts_delta_us - wall_delta_us;
+                    drift_us = Some(drift);
+                    if inner.drift_samples == 0 {
+                        inner.drift_min_us = drift;
+                        inner.drift_max_us = drift;
+                    } else {
+                        if drift < inner.drift_min_us {
+                            inner.drift_min_us = drift;
+                        }
+                        if drift > inner.drift_max_us {
+                            inner.drift_max_us = drift;
+                        }
+                    }
+                    inner.drift_samples += 1;
+                }
+            }
+        }
+
+        match info.duration {
+            None => inner.dur_none += 1,
+            Some(0) => inner.dur_zero += 1,
+            Some(duration) => {
+                let us = duration / 1_000;
+                inner.dur_sum_us += us;
+                inner.dur_samples += 1;
+                if inner.dur_min_us == 0 || us < inner.dur_min_us {
+                    inner.dur_min_us = us;
+                }
+                if us > inner.dur_max_us {
+                    inner.dur_max_us = us;
+                }
+            }
+        }
+
+        if let Some(offset) = info.offset {
+            if let Some(previous) = inner.last_offset {
+                if offset != previous.wrapping_add(1) {
+                    inner.offset_changes += 1;
+                }
+            }
+            inner.last_offset = Some(offset);
+        }
+
+        let trace_line = if inner.trace_remaining > 0 {
+            inner.trace_remaining -= 1;
+            let elapsed = inner
+                .start
+                .map(|start| now.duration_since(start).as_secs_f64())
+                .unwrap_or(0.0);
+            let fmt_ms = |value: Option<u64>| match value {
+                Some(value) => format!("+{:.3}ms", value as f64 / 1000.0),
+                None => "-".to_string(),
+            };
+            let fmt_pts = |value: Option<u64>| match value {
+                Some(value) => format!("{:.3}ms", value as f64 / 1_000_000.0),
+                None => "none".to_string(),
+            };
+            let fmt_count = |value: Option<u64>| match value {
+                Some(value) => value.to_string(),
+                None => "-".to_string(),
+            };
+            Some(format!(
+                "usm-host: raw-buf #{:06} t={:.6}s arr_dt={} pts_dt={} drift={} \
+                 pts={} dts={} dur={} flags=0x{:x} off={} off_end={} mem={} dmabuf={} size={}",
+                inner.count,
+                elapsed,
+                fmt_ms(arrival_gap_us),
+                fmt_ms(pts_gap_us),
+                match drift_us {
+                    Some(us) => format!("{:+.3}ms", us as f64 / 1000.0),
+                    None => "-".to_string(),
+                },
+                fmt_pts(info.pts),
+                fmt_pts(info.dts),
+                fmt_pts(info.duration),
+                info.flags,
+                fmt_count(info.offset),
+                fmt_count(info.offset_end),
+                info.n_memory,
+                info.dmabuf,
+                info.size,
+            ))
+        } else {
+            None
+        };
+
+        drop(inner);
+        if let Some(line) = trace_line {
+            eprintln!("{line}");
+        }
+    }
+
+    pub fn take(&self) -> TimingSnapshot {
+        let mut inner = self.inner.lock().unwrap();
+        let snapshot = TimingSnapshot {
+            count: inner.count,
+            arrival_samples: inner.arrival_samples,
+            arrival_avg_ms: avg_ms(inner.arrival_sum_us, inner.arrival_samples),
+            arrival_min_ms: inner.arrival_min_us as f64 / 1000.0,
+            arrival_max_ms: inner.arrival_max_us as f64 / 1000.0,
+            tight_arrivals: inner.tight_arrivals,
+            pts_samples: inner.pts_samples,
+            pts_avg_ms: avg_ms(inner.pts_sum_us, inner.pts_samples),
+            pts_min_ms: inner.pts_min_us as f64 / 1000.0,
+            pts_max_ms: inner.pts_max_us as f64 / 1000.0,
+            pts_equal: inner.pts_equal,
+            backwards: inner.backwards,
+            no_pts: inner.no_pts,
+            drift_samples: inner.drift_samples,
+            drift_min_ms: inner.drift_min_us as f64 / 1000.0,
+            drift_max_ms: inner.drift_max_us as f64 / 1000.0,
+            dur_samples: inner.dur_samples,
+            dur_avg_ms: avg_ms(inner.dur_sum_us, inner.dur_samples),
+            dur_min_ms: inner.dur_min_us as f64 / 1000.0,
+            dur_max_ms: inner.dur_max_us as f64 / 1000.0,
+            dur_none: inner.dur_none,
+            dur_zero: inner.dur_zero,
+            flags_nonzero: inner.flags_nonzero,
+            offset_changes: inner.offset_changes,
+            dmabuf: inner.dmabuf,
+            multi_memory: inner.multi_memory,
+        };
+
+        // Keep the first/last sample anchors so drift and inter-arrival times
+        // stay continuous across a report boundary.
+        inner.count = 0;
+        inner.arrival_sum_us = 0;
+        inner.arrival_min_us = 0;
+        inner.arrival_max_us = 0;
+        inner.arrival_samples = 0;
+        inner.tight_arrivals = 0;
+        inner.pts_sum_us = 0;
+        inner.pts_min_us = 0;
+        inner.pts_max_us = 0;
+        inner.pts_samples = 0;
+        inner.pts_equal = 0;
+        inner.backwards = 0;
+        inner.no_pts = 0;
+        inner.drift_min_us = 0;
+        inner.drift_max_us = 0;
+        inner.drift_samples = 0;
+        inner.dur_sum_us = 0;
+        inner.dur_min_us = 0;
+        inner.dur_max_us = 0;
+        inner.dur_samples = 0;
+        inner.dur_none = 0;
+        inner.dur_zero = 0;
+        inner.flags_nonzero = 0;
+        inner.offset_changes = 0;
+        inner.dmabuf = 0;
+        inner.multi_memory = 0;
+        snapshot
+    }
+}
+
+/// Format one raw capture timing interval.
+pub fn timing_text(snapshot: &TimingSnapshot) -> String {
+    let drift = if snapshot.drift_samples == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:+.1}..{:+.1} ms span {:.1}",
+            snapshot.drift_min_ms,
+            snapshot.drift_max_ms,
+            snapshot.drift_max_ms - snapshot.drift_min_ms
+        )
+    };
+    let arrival = if snapshot.arrival_samples == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:.1}/{:.1}/{:.1} ms, <5ms {}",
+            snapshot.arrival_avg_ms,
+            snapshot.arrival_min_ms,
+            snapshot.arrival_max_ms,
+            snapshot.tight_arrivals
+        )
+    };
+    let pts = if snapshot.pts_samples == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:.1}/{:.1}/{:.1} ms",
+            snapshot.pts_avg_ms, snapshot.pts_min_ms, snapshot.pts_max_ms
+        )
+    };
+    let duration = if snapshot.dur_samples == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:.1}/{:.1}/{:.1} ms",
+            snapshot.dur_avg_ms, snapshot.dur_min_ms, snapshot.dur_max_ms
+        )
+    };
+    format!(
+        "n={} arr {} | pts {} (eq {}, back {}, none {}) | drift {} | dur {} \
+         (none {}, zero {}) | flags {}, off-jumps {}, dmabuf {}/{}, multi-mem {}",
+        snapshot.count,
+        arrival,
+        pts,
+        snapshot.pts_equal,
+        snapshot.backwards,
+        snapshot.no_pts,
+        drift,
+        duration,
+        snapshot.dur_none,
+        snapshot.dur_zero,
+        snapshot.flags_nonzero,
+        snapshot.offset_changes,
+        snapshot.dmabuf,
+        snapshot.count,
+        snapshot.multi_memory
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +687,58 @@ mod tests {
         assert_eq!(snapshot.max_ms, 30.0);
         assert_eq!(snapshot.avg_ms, 20.0);
         assert_eq!(latency.take().samples, 0);
+    }
+
+    fn buffer(pts: Option<u64>, duration: Option<u64>) -> BufferInfo {
+        BufferInfo {
+            pts,
+            dts: pts,
+            duration,
+            flags: 0,
+            offset: None,
+            offset_end: None,
+            size: 10,
+            n_memory: 1,
+            dmabuf: true,
+        }
+    }
+
+    #[test]
+    fn timing_records_timestamp_gaps_durations_and_memory() {
+        let timing = Timing::new();
+        timing.record(buffer(Some(1_000_000_000), Some(16_666_667)));
+        timing.record(buffer(Some(1_016_666_667), Some(16_666_667)));
+        timing.record(buffer(Some(1_033_333_334), Some(16_666_667)));
+
+        let snapshot = timing.take();
+        assert_eq!(snapshot.count, 3);
+        assert_eq!(snapshot.arrival_samples, 2);
+        assert_eq!(snapshot.pts_samples, 2);
+        assert!((snapshot.pts_avg_ms - 16.666).abs() < 0.01);
+        assert_eq!(snapshot.dur_samples, 3);
+        assert!((snapshot.dur_avg_ms - 16.666).abs() < 0.01);
+        assert_eq!(snapshot.dmabuf, 3);
+        assert_eq!(snapshot.no_pts, 0);
+
+        let second = timing.take();
+        assert_eq!(second.count, 0);
+        assert_eq!(second.drift_samples, 0);
+    }
+
+    #[test]
+    fn timing_counts_missing_and_repeated_timestamps() {
+        let timing = Timing::new();
+        timing.record(buffer(None, None));
+        timing.record(buffer(None, Some(0)));
+        timing.record(buffer(Some(5_000_000_000), Some(16_666_667)));
+        // A keepalive resend can repeat the previous timestamp.
+        timing.record(buffer(Some(5_000_000_000), Some(16_666_667)));
+
+        let snapshot = timing.take();
+        assert_eq!(snapshot.no_pts, 2);
+        assert_eq!(snapshot.pts_equal, 1);
+        assert_eq!(snapshot.pts_samples, 0);
+        assert_eq!(snapshot.dur_none, 1);
+        assert_eq!(snapshot.dur_zero, 1);
     }
 }

@@ -16,7 +16,7 @@ use gstreamer_app as gst_app;
 use socket2::{Domain, Protocol, Socket, Type};
 use usm_protocol::{Header, Kind, Packetizer, CONTROL_PORT, VIDEO_PORT};
 
-use metrics::{gap_text, interval_text, Latency, Stage};
+use metrics::{gap_text, interval_text, timing_text, BufferInfo, Latency, Stage, Timing};
 use portal::PortalStream;
 
 #[derive(Parser, Debug)]
@@ -94,6 +94,22 @@ struct Args {
     /// Development aid: only measure the capture rate, no encoding.
     #[arg(long)]
     capture_only: bool,
+
+    /// Capture-only: keep PipeWire's own buffer timestamps. By default
+    /// `pipewiresrc` replaces them with the wall-clock arrival time, which
+    /// makes native timestamps invisible.
+    #[arg(long)]
+    native_timestamps: bool,
+
+    /// Capture-only: print this many raw buffers with PTS, duration, flags and
+    /// wall-clock arrival. 0 disables the per-buffer trace.
+    #[arg(long, default_value_t = 0)]
+    trace_buffers: u64,
+
+    /// Capture-only: negotiate this framerate on the PipeWire source.
+    /// 0 leaves the source's own `framerate=0/1`.
+    #[arg(long, default_value_t = 0)]
+    request_framerate: u32,
 }
 
 fn main() -> Result<()> {
@@ -104,6 +120,19 @@ fn main() -> Result<()> {
         return Err(anyhow!(
             "--test-source and --source-file are mutually exclusive"
         ));
+    }
+
+    if !args.capture_only && (args.native_timestamps || args.trace_buffers > 0) {
+        eprintln!(
+            "usm-host: note: --native-timestamps and --trace-buffers only apply \
+             to --capture-only; the streaming pipeline keeps do-timestamp=true"
+        );
+    }
+    if !args.capture_only && args.request_framerate > 0 {
+        eprintln!(
+            "usm-host: note: --request-framerate only applies to --capture-only; \
+             use --encoder-framerate to give the encoder a fixed rate"
+        );
     }
 
     let stream = if args.test_source || args.source_file.is_some() {
@@ -266,7 +295,13 @@ fn main() -> Result<()> {
             ));
         }
 
-        let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
+        let pull_started = Instant::now();
+        let pulled = appsink.try_pull_sample(gst::ClockTime::from_mseconds(200));
+        // How long the application itself blocked waiting for an encoded
+        // frame, independent of anything the capture or conversion threads
+        // were doing.
+        metrics.note_pull(pull_started.elapsed(), pulled.is_some());
+        let Some(sample) = pulled else {
             // No frame in 200 ms: report an idle pipeline.
             maybe_report(
                 &metrics,
@@ -528,6 +563,8 @@ struct Metrics {
     stages: Stages,
     pulled: Arc<Stage>,
     pipeline_delay: Arc<Latency>,
+    pull_wait: Arc<Latency>,
+    pull_empty: AtomicU64,
     queue: Option<gst::Element>,
     sndbuf: usize,
 }
@@ -538,8 +575,21 @@ impl Metrics {
             stages,
             pulled: Arc::new(Stage::new()),
             pipeline_delay: Arc::new(Latency::new()),
+            pull_wait: Arc::new(Latency::new()),
+            pull_empty: AtomicU64::new(0),
             queue,
             sndbuf,
+        }
+    }
+
+    /// Record one `appsink` pull. This is the only place the application
+    /// itself blocks on the pipeline; the raw PipeWire pull happens on
+    /// `pipewiresrc`'s streaming thread.
+    fn note_pull(&self, blocked: Duration, got_frame: bool) {
+        if got_frame {
+            self.pull_wait.record(blocked);
+        } else {
+            self.pull_empty.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -551,6 +601,8 @@ impl Metrics {
         let enc_out = self.stages.enc_out.as_ref().map(|stage| stage.take());
         let pulled = self.pulled.take();
         let pipeline_delay = self.pipeline_delay.take();
+        let pull_wait = self.pull_wait.take();
+        let pull_empty = self.pull_empty.swap(0, Ordering::Relaxed);
         let send_wait = send_wait.take();
 
         let fps = |interval: u64| interval as f64 / secs;
@@ -610,7 +662,19 @@ impl Metrics {
         } else {
             "n/a".to_string()
         };
-        eprintln!("usm-host: capture->pull {} (avg/min/max)", delay);
+        let pull_block = if pull_wait.samples > 0 {
+            format!(
+                "{:.1}/{:.1}/{:.1} ms",
+                pull_wait.avg_ms, pull_wait.min_ms, pull_wait.max_ms
+            )
+        } else {
+            "n/a".to_string()
+        };
+        eprintln!(
+            "usm-host: capture->pull {} (avg/min/max), \
+             appsink pull-block {} (avg/min/max), idle pulls {}",
+            delay, pull_block, pull_empty
+        );
 
         let sent_frames = counters.frames.swap(0, Ordering::Relaxed);
         let sent_packets = counters.packets.swap(0, Ordering::Relaxed);
@@ -693,7 +757,7 @@ fn capture_probe(stream: Option<&PortalStream>, args: &Args) -> Result<()> {
         let src = gst::ElementFactory::make("pipewiresrc")
             .property("fd", stream.fd)
             .property("path", stream.node_id.to_string())
-            .property("do-timestamp", true)
+            .property("do-timestamp", !args.native_timestamps)
             .build()?;
         apply_keepalive(&src, args.keepalive_ms);
         src
@@ -705,10 +769,8 @@ fn capture_probe(stream: Option<&PortalStream>, args: &Args) -> Result<()> {
             .field("height", 768i32)
             .field("framerate", gst::Fraction::new(60, 1))
             .build()
-    } else if args.no_dmabuf {
-        gst::Caps::from_str("video/x-raw(memory:SystemMemory)")?
     } else {
-        gst::Caps::from_str("video/x-raw(memory:DMABuf)")?
+        capture_caps(args.no_dmabuf, args.request_framerate)?
     };
     let capsfilter = gst::ElementFactory::make("capsfilter")
         .property("caps", caps)
@@ -733,19 +795,43 @@ fn capture_probe(stream: Option<&PortalStream>, args: &Args) -> Result<()> {
     let raw = Arc::new(Stage::new());
     let post_in = Arc::new(Stage::new());
     let post_out = Arc::new(Stage::new());
+    let timing = Arc::new(Timing::new());
+    if args.trace_buffers > 0 {
+        timing.set_trace(args.trace_buffers);
+    }
     attach_stage(&src, "src", Arc::clone(&raw));
+    attach_timing(&src, "src", Arc::clone(&timing));
     attach_stage(&post, "sink", Arc::clone(&post_in));
     attach_stage(&post, "src", Arc::clone(&post_out));
 
     pipeline.set_state(gst::State::Playing)?;
-    eprintln!("usm-host: capture-only probe running");
+    if !args.test_source {
+        describe_pipewiresrc(&src);
+    }
+    eprintln!(
+        "usm-host: capture-only probe running (do-timestamp={}, \
+         request-framerate={}, dmabuf={}, trace-buffers={})",
+        !args.native_timestamps, args.request_framerate, !args.no_dmabuf, args.trace_buffers
+    );
+    if !args.test_source && !args.native_timestamps {
+        eprintln!(
+            "usm-host: note: do-timestamp replaces PipeWire's PTS with the \
+             arrival time; rerun with --native-timestamps to compare them"
+        );
+    }
     let mut last = Instant::now();
+    let mut caps_printed = false;
     loop {
         std::thread::sleep(Duration::from_secs(args.stats_interval.max(1)));
         let secs = last.elapsed().as_secs_f64();
+        if !caps_printed {
+            print_negotiated_caps(&src, &post);
+            caps_printed = true;
+        }
         let raw_now = raw.take();
         let post_in_now = post_in.take();
         let post_out_now = post_out.take();
+        let timing_now = timing.take();
         eprintln!(
             "usm-host: capture-only raw {:.1} fps [{}], conv-in {:.1} fps [{}], \
              conv-out {:.1} fps, queue-drops≈{}",
@@ -756,6 +842,7 @@ fn capture_probe(stream: Option<&PortalStream>, args: &Args) -> Result<()> {
             post_out_now.interval as f64 / secs,
             raw_now.interval.saturating_sub(post_in_now.interval)
         );
+        eprintln!("usm-host: capture-only timing {}", timing_text(&timing_now));
         last = Instant::now();
     }
 }
@@ -1025,6 +1112,91 @@ fn attach_stage(element: &gst::Element, pad_name: &str, stage: Arc<Stage>) {
     });
 }
 
+/// Record the full timing metadata of each raw buffer instead of only its PTS.
+/// Attached to the same pad as `attach_stage`; the extra work is a few integer
+/// reads per frame.
+fn attach_timing(element: &gst::Element, pad_name: &str, timing: Arc<Timing>) {
+    let Some(pad) = element.static_pad(pad_name) else {
+        return;
+    };
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buffer) = info.buffer() {
+            let n_memory = buffer.n_memory();
+            let dmabuf = (0..n_memory).any(|index| buffer.peek_memory(index).is_type("DMABuf"));
+            let time = |value: Option<gst::ClockTime>| value.map(|value| value.nseconds());
+            let offset = buffer.offset();
+            let offset_end = buffer.offset_end();
+            timing.record(BufferInfo {
+                pts: time(buffer.pts()),
+                dts: time(buffer.dts()),
+                duration: time(buffer.duration()),
+                flags: buffer.flags().bits(),
+                offset: (offset != gst::format::Buffers::OFFSET_NONE).then_some(offset),
+                offset_end: (offset_end != gst::format::Buffers::OFFSET_NONE).then_some(offset_end),
+                size: buffer.size(),
+                n_memory,
+                dmabuf,
+            });
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Build the caps filter used by the capture-only probe.
+///
+/// The memory feature selects the zero-copy path; the framerate field is only
+/// present when the operator asks for a fixed rate, because the portal
+/// publishes `framerate=0/1` by default.
+fn capture_caps(no_dmabuf: bool, request_framerate: u32) -> Result<gst::Caps> {
+    let memory = if no_dmabuf {
+        "memory:SystemMemory"
+    } else {
+        "memory:DMABuf"
+    };
+    let mut text = format!("video/x-raw({memory})");
+    if request_framerate > 0 {
+        text.push_str(&format!(", framerate={}/1", request_framerate));
+    }
+    gst::Caps::from_str(&text).context("invalid capture caps")
+}
+
+/// Print the PipeWire source's own configuration. `stream-properties` is where
+/// the portal's framerate request would appear, if the compositor published
+/// one.
+fn describe_pipewiresrc(src: &gst::Element) {
+    for property in [
+        "path",
+        "do-timestamp",
+        "keepalive-time",
+        "resend-last",
+        "stream-properties",
+    ] {
+        if src.find_property(property).is_some() {
+            eprintln!(
+                "usm-host: pipewiresrc {property} = {:?}",
+                src.property_value(property)
+            );
+        }
+    }
+}
+
+/// Print what the pipeline actually negotiated, including the source's
+/// `framerate` and `max-framerate` fields.
+fn print_negotiated_caps(src: &gst::Element, post: &gst::Element) {
+    for (label, element, pad_name) in [
+        ("src", src, "src"),
+        ("conv-in", post, "sink"),
+        ("conv-out", post, "src"),
+    ] {
+        if let Some(caps) = element
+            .static_pad(pad_name)
+            .and_then(|pad| pad.current_caps().map(|caps| caps.to_owned()))
+        {
+            eprintln!("usm-host: capture {label} caps {caps}");
+        }
+    }
+}
+
 /// Ask the encoder to emit an IDR at the next frame.
 ///
 /// A downstream force-key-unit event is delivered to the element that owns
@@ -1157,4 +1329,34 @@ fn unix_us() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_caps_carry_memory_and_optional_framerate() {
+        gst::init().unwrap();
+
+        let caps = capture_caps(false, 0).unwrap();
+        assert_eq!(caps.to_string(), "video/x-raw(memory:DMABuf)");
+        assert!(caps.features(0).unwrap().contains("memory:DMABuf"));
+
+        // SystemMemory is the default feature, so GStreamer prints it as a
+        // plain `video/x-raw`.
+        let caps = capture_caps(true, 0).unwrap();
+        assert_eq!(caps.to_string(), "video/x-raw");
+        assert!(caps.features(0).unwrap().contains("memory:SystemMemory"));
+
+        let caps = capture_caps(false, 60).unwrap();
+        let text = caps.to_string();
+        assert!(text.contains("memory:DMABuf"), "{text}");
+        assert!(text.contains("framerate=(fraction)60/1"), "{text}");
+        assert!(caps
+            .structure(0)
+            .unwrap()
+            .get::<gst::Fraction>("framerate")
+            .is_ok());
+    }
 }
