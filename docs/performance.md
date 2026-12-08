@@ -488,6 +488,43 @@ usm-client --sink convert --host <lenovo-ip> --stats-interval 1 2>&1 | \
   tee /tmp/usm-client.log
 ```
 
+### 9.1 The prediction to check
+
+The portal trace already recorded in §4 gives a quantitative model of the
+real cadence. The portal paces itself with
+
+```
+delay = clamp(1000/target_fps - copy_time - 1, 6, 1000)
+```
+
+and it targets 120 fps, so the 6 ms floor always wins and the cycle collapses
+to `copy_time + 6 ms`. The compositor's copy takes one or two 11.2 ms refreshes
+(89.5 Hz display), which predicts:
+
+| compositor copy | cycle | rate |
+|---|---|---|
+| 8.5 ms | 14.5 ms | 69 fps |
+| 10.6 ms | 16.6 ms | 60 fps |
+| 22.4 ms | 28.4 ms | 35 fps |
+
+That is exactly the 34–69 fps envelope measured on the Lenovo. The
+`--native-timestamps` run therefore has a falsifiable expectation:
+
+- `pts` gaps cluster at **14.5 / 16.6 / 28.4 ms**, not at a flat 16.7 ms, and
+- `arr` gaps match `pts` gaps, with a drift span of only a few milliseconds.
+
+If that holds, PipeWire is delivering exactly what the compositor produced,
+the application is not the bottleneck, and **no sender-side change can raise
+the capture rate**: the copy itself is the limit. The options are then to
+stop the portal from pacing (a direct `zwlr_screencopy` backend) or to accept
+the source rate and let the receiver present at a steady rate with a bounded
+one-frame repeat.
+
+If instead `pts` gaps are a flat 16.7 ms while `arr` gaps are 28 ms and the
+drift span grows, the frames already existed and arrived late: the delay is
+in PipeWire's delivery to us (buffer queueing, DMA-BUF import, or thread
+scheduling), and that is fixable in the sender.
+
 Each capture-only interval prints two lines:
 
 ```
