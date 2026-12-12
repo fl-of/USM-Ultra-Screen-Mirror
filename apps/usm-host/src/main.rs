@@ -106,8 +106,8 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     trace_buffers: u64,
 
-    /// Capture-only: negotiate this framerate on the PipeWire source.
-    /// 0 leaves the source's own `framerate=0/1`.
+    /// Capture-only: ask the portal to cap frame production at this rate by
+    /// setting `max-framerate`. 0 leaves the portal's own limit.
     #[arg(long, default_value_t = 0)]
     request_framerate: u32,
 }
@@ -804,7 +804,11 @@ fn capture_probe(stream: Option<&PortalStream>, args: &Args) -> Result<()> {
     attach_stage(&post, "sink", Arc::clone(&post_in));
     attach_stage(&post, "src", Arc::clone(&post_out));
 
-    pipeline.set_state(gst::State::Playing)?;
+    // Report the reason from the bus. Plain `set_state` only yields the
+    // generic "Element failed to change its state", which hides whether the
+    // request was rejected by caps negotiation or by the portal.
+    let mut last = Instant::now();
+    start_and_check(&pipeline)?;
     if !args.test_source {
         describe_pipewiresrc(&src);
     }
@@ -819,7 +823,6 @@ fn capture_probe(stream: Option<&PortalStream>, args: &Args) -> Result<()> {
              arrival time; rerun with --native-timestamps to compare them"
         );
     }
-    let mut last = Instant::now();
     let mut caps_printed = false;
     loop {
         std::thread::sleep(Duration::from_secs(args.stats_interval.max(1)));
@@ -1122,7 +1125,18 @@ fn attach_timing(element: &gst::Element, pad_name: &str, timing: Arc<Timing>) {
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         if let Some(buffer) = info.buffer() {
             let n_memory = buffer.n_memory();
-            let dmabuf = (0..n_memory).any(|index| buffer.peek_memory(index).is_type("DMABuf"));
+            // `memory:DMABuf` is the caps feature name. The allocator's
+            // `mem_type` is the authoritative answer for the buffers that
+            // actually arrive: `dmabuf` for the DMA-BUF allocator, `fd` for
+            // MemFd/SHM memory.
+            let memory_types = (0..n_memory)
+                .filter_map(|index| {
+                    buffer
+                        .peek_memory(index)
+                        .allocator()
+                        .map(|allocator| &**allocator.memory_type())
+                })
+                .collect::<Vec<_>>();
             let time = |value: Option<gst::ClockTime>| value.map(|value| value.nseconds());
             let offset = buffer.offset();
             let offset_end = buffer.offset_end();
@@ -1135,7 +1149,7 @@ fn attach_timing(element: &gst::Element, pad_name: &str, timing: Arc<Timing>) {
                 offset_end: (offset_end != gst::format::Buffers::OFFSET_NONE).then_some(offset_end),
                 size: buffer.size(),
                 n_memory,
-                dmabuf,
+                memory_types,
             });
         }
         gst::PadProbeReturn::Ok
@@ -1144,9 +1158,12 @@ fn attach_timing(element: &gst::Element, pad_name: &str, timing: Arc<Timing>) {
 
 /// Build the caps filter used by the capture-only probe.
 ///
-/// The memory feature selects the zero-copy path; the framerate field is only
-/// present when the operator asks for a fixed rate, because the portal
-/// publishes `framerate=0/1` by default.
+/// The memory feature selects the zero-copy path. Frame rate is requested as
+/// `max-framerate`, not `framerate`: a screencast portal publishes
+/// `framerate=0/1` (variable rate) and its rate limit as
+/// `max-framerate=(fraction)[1/1, N/1]`. Constraining `framerate` to a fixed
+/// value can never intersect that and the source fails to negotiate; the
+/// portal reads `max-framerate` back and paces its copies to it.
 fn capture_caps(no_dmabuf: bool, request_framerate: u32) -> Result<gst::Caps> {
     let memory = if no_dmabuf {
         "memory:SystemMemory"
@@ -1155,7 +1172,7 @@ fn capture_caps(no_dmabuf: bool, request_framerate: u32) -> Result<gst::Caps> {
     };
     let mut text = format!("video/x-raw({memory})");
     if request_framerate > 0 {
-        text.push_str(&format!(", framerate={}/1", request_framerate));
+        text.push_str(&format!(", max-framerate={}/1", request_framerate));
     }
     gst::Caps::from_str(&text).context("invalid capture caps")
 }
@@ -1349,14 +1366,46 @@ mod tests {
         assert_eq!(caps.to_string(), "video/x-raw");
         assert!(caps.features(0).unwrap().contains("memory:SystemMemory"));
 
+        // The portal publishes `framerate=0/1`; a fixed `framerate` here can
+        // never intersect it. The rate limit belongs in `max-framerate`.
         let caps = capture_caps(false, 60).unwrap();
         let text = caps.to_string();
         assert!(text.contains("memory:DMABuf"), "{text}");
-        assert!(text.contains("framerate=(fraction)60/1"), "{text}");
-        assert!(caps
-            .structure(0)
-            .unwrap()
-            .get::<gst::Fraction>("framerate")
-            .is_ok());
+        assert!(text.contains("max-framerate=(fraction)60/1"), "{text}");
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(
+            structure.get::<gst::Fraction>("max-framerate").unwrap(),
+            gst::Fraction::new(60, 1)
+        );
+        assert!(structure.get::<gst::Fraction>("framerate").is_err());
+    }
+
+    #[test]
+    fn portal_variable_framerate_intersects_max_framerate_only() {
+        gst::init().unwrap();
+
+        // What xdg-desktop-portal-hyprland publishes for a screencast: a
+        // variable `framerate`, and the rate limit as a `max-framerate` range.
+        let portal = gst::Caps::from_str(
+            "video/x-raw(memory:DMABuf), framerate=(fraction)0/1, \
+             max-framerate=(fraction)[1/1, 120/1]",
+        )
+        .unwrap();
+
+        let intersection = portal.intersect(&capture_caps(false, 60).unwrap());
+        assert!(!intersection.is_empty());
+        assert_eq!(
+            intersection
+                .structure(0)
+                .unwrap()
+                .get::<gst::Fraction>("max-framerate")
+                .unwrap(),
+            gst::Fraction::new(60, 1)
+        );
+
+        // The old shape: asking for a fixed framerate cannot intersect 0/1.
+        let old_request =
+            gst::Caps::from_str("video/x-raw(memory:DMABuf), framerate=(fraction)60/1").unwrap();
+        assert!(portal.intersect(&old_request).is_empty());
     }
 }

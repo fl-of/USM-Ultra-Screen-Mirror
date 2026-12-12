@@ -462,7 +462,7 @@ usm-host --capture-only --stats-interval 1 --trace-buffers 20 2>&1 | \
 usm-host --capture-only --native-timestamps --stats-interval 1 \
   --trace-buffers 40 2>&1 | tee /tmp/usm-capture-native.log
 
-# 4. Does asking the source for a fixed 60 fps change delivery?
+# 4. Cap portal production at 60 fps through the source's max-framerate.
 usm-host --capture-only --native-timestamps --request-framerate 60 \
   --stats-interval 1 2>&1 | tee /tmp/usm-capture-fps60.log
 
@@ -470,15 +470,19 @@ usm-host --capture-only --native-timestamps --request-framerate 60 \
 usm-host --capture-only --native-timestamps --no-dmabuf --stats-interval 1 \
   2>&1 | tee /tmp/usm-capture-shm.log
 
-# 6. Full real path, default settings. `appsink pull-block` is the only place
-#    the application itself waits for the pipeline.
+# 6. Fill compositor idle gaps: pipewiresrc repeats its last buffer with a
+#    fresh PTS when no new frame arrives within keepalive-time. The repeat
+#    keeps the original memory, so the `memory` field must stay `dmabuf`.
+usm-host --capture-only --native-timestamps --keepalive-ms 16 \
+  --stats-interval 1 2>&1 | tee /tmp/usm-capture-keepalive.log
+
+# 7. Full real path. `appsink pull-block` is the only place the application
+#    itself waits for the pipeline.
 usm-host --peer <chromebook-ip> --stats-interval 1 2>&1 | tee /tmp/usm-host-real.log
 
-# 7. Give VA-API a real frame rate and test the pre-encoder queue.
+# 8. Give VA-API a real frame rate and test the pre-encoder queue.
 usm-host --peer <chromebook-ip> --encoder-framerate 60 --stats-interval 1 2>&1 | \
   tee /tmp/usm-host-fps60.log
-usm-host --peer <chromebook-ip> --queue-buffers 4 --keepalive-ms 1000 \
-  --stats-interval 1 2>&1 | tee /tmp/usm-host-keepalive.log
 ```
 
 On the **Chromebook**, while moving windows, scrolling and playing video:
@@ -531,7 +535,8 @@ Each capture-only interval prints two lines:
 capture-only raw 40.9 fps [24.8/17.1/44.8 ms], conv-in ..., queue-drops≈0
 capture-only timing n=82 arr 24.4/3.1/61.0 ms, <5ms 12 | pts 16.7/16.7/16.7 ms
   (eq 0, back 0, none 0) | drift -4.0..+1.0 ms span 5.0 | dur 16.7/16.7/16.7 ms
-  (none 0, zero 0) | flags 0, off-jumps 0, dmabuf 82/82, multi-mem 0
+  (none 0, zero 0) | flags 0, off-jumps 0, dmabuf 82/82, memory dmabuf=82,
+  multi-mem 0
 ```
 
 Interpretation:
@@ -555,15 +560,26 @@ Interpretation:
   advertised 60 fps; a duration of `0` or `none` means it did not. `eq` counts
   repeated PTS, which is what `resend-last`/keepalive produces; `none` counts
   buffers without a timestamp.
-- **`flags`, `off-jumps`, `dmabuf`.** Discontinuity flags on every buffer, or
-  a jumping `off` sequence, point at buffer reuse/hand-off problems.
-  `dmabuf N/N` confirms the listed memory type; run step 5 if you suspect
-  import stalls.
-- **`--request-framerate 60` only changes caps.** If `raw` and `pts` are
-  unchanged, the portal/compositor is ignoring or rejecting the request.
+- **`flags`, `off-jumps`, `dmabuf`, `memory`.** Discontinuity flags on every
+  buffer, or a jumping `off` sequence, point at buffer reuse/hand-off problems.
+  `dmabuf N/N` counts frames whose allocator `mem_type` is `dmabuf`; `memory`
+  lists the allocator names actually seen. `memory:DMABuf` is a *caps feature*
+  and must not be compared with `mem_type`: the allocator name is the lower-case
+  `dmabuf`. `memory fd=…` means the source delivered MemFd/SHM buffers (the
+  portal's SHM fallback), so the zero-copy assumption no longer holds.
+- **`--request-framerate 60` sets `max-framerate`, not `framerate`.** A
+  screencast portal publishes `framerate=0/1` (variable) and
+  `max-framerate=(fraction)[1/1, N/1]`. A fixed `framerate=60/1` cannot
+  intersect `0/1`, so negotiation fails with `not-negotiated`; the portal
+  reads `max-framerate` back and paces its copies to it. If `raw` and `pts`
+  are unchanged at the same value, the portal/compositor was already at or
+  below the requested cap.
 - **`raw` 60 fps on `--test-source` but low/spiky on the real desktop:**
   PipeWire/compositor delivery is the limiter. The mirror can only be as
   smooth as `raw`; forcing 60 fps with `videorate` only duplicates frames.
+  `--keepalive-ms 16` duplicates the *last captured frame* upstream of the
+  conversion, with a fresh PTS, which fills idle gaps without changing the
+  memory type.
 - **`raw` fine but `conv-in`/`enc-in` low and the queue at its limit:**
   encoding is behind; input drops are safe but `--queue-buffers` and
   `--encoder-framerate` change the behaviour.
@@ -577,6 +593,41 @@ Interpretation:
 - Receiver `submitted` high but `rendered` low: the compositor/sink is
   dropping; try `--sink direct`, `--sink gl` or reduce resolution.
 - `appsrc N bufs` grows: the decoder or display is behind, not the network.
+
+### 9.2 What the Lenovo runs established
+
+These are measured facts from the ThinkPad (Hyprland, eDP-1 at **89.51 Hz**,
+xdg-desktop-portal-hyprland, GStreamer 1.28.9, pipewiresrc from PipeWire
+1.6.12), not hypotheses:
+
+1. **The probe was asking the wrong question about DMA-BUF.** `memory:DMABuf`
+   is a caps *feature*; the DMA-BUF allocator's `mem_type` is the lower-case
+   `dmabuf` (and `gst_is_dmabuf_memory` checks the allocator type, not the
+   string). The old check `Memory::is_type("DMABuf")` could never be true, so
+   `dmabuf 0/N` on a perfectly normal DMABuf stream was a probe bug. The
+   probe now prints the allocator names (`memory dmabuf=N`); a delivered
+   MemFd/SHM buffer shows as `memory fd=N`.
+2. **`--request-framerate 60` could not negotiate.** The portal publishes
+   `framerate=0/1` as a fixed value and the real limit as
+   `max-framerate=(fraction)[1/1, N/1]` (xdph `fixate_format`/`build_format`).
+   A capsfilter demanding `framerate=60/1` intersects to an empty set, the
+   source posts `not-negotiated`, and `set_state(Playing)` fails. The probe
+   now asks for `max-framerate=60/1`, which intersects, is read back by the
+   portal as `pwVideoInfo.max_framerate`, and sets `sharingData.framerate`.
+   The unit test reproduces both halves of the intersection.
+3. **The irregularity is in production, not dequeue.** Test 1 showed
+   `arr_dt ≈ pts_dt` with a drift span of 0.6 ms (large gaps 103/189/479 ms
+   appeared in both clocks), `raw 38.0–61 fps`, and `queue-drops ≈ 0`. Frames
+   are timestamped when they are delivered, so the app is not sitting on
+   queued frames. The cadence is the portal's pacing
+   (`copy_time + ≥6 ms`, quantised to 11.17 ms refreshes) plus periods where
+   the compositor produced no new frame at all.
+4. **What is left is idle compositor time, not copy scheduling.** On an idle
+   desktop screencopy waits for the next rendered frame, so a multi-hundred-
+   millisecond gap is expected and is not a stall. `--keepalive-ms 16` makes
+   pipewiresrc repeat the last buffer (same memory, fresh PTS) during those
+   gaps, giving the encoder and the receiver a continuous 60 fps cadence
+   without inventing pixels.
 
 None of these numbers, by themselves, prove end-to-end smoothness. The
 acceptance test remains the optical one (phone filming both screens), because

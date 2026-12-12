@@ -238,7 +238,7 @@ pub fn gap_text(snapshot: &Snapshot) -> String {
 /// that same arrival time, which hides whether PipeWire produced the frame
 /// regularly; with `do-timestamp=false` the PTS is PipeWire's native timestamp
 /// and the two can be compared.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BufferInfo {
     pub pts: Option<u64>,
     pub dts: Option<u64>,
@@ -248,7 +248,11 @@ pub struct BufferInfo {
     pub offset_end: Option<u64>,
     pub size: usize,
     pub n_memory: usize,
-    pub dmabuf: bool,
+    /// The allocator `mem_type` of every memory in the buffer, e.g. `dmabuf`
+    /// or `fd`. This is not the caps feature (`memory:DMABuf`): caps are
+    /// negotiated before any buffer arrives, so only the allocator name tells
+    /// what the source actually delivered.
+    pub memory_types: Vec<&'static str>,
 }
 
 /// Detailed timing for the raw capture pad.
@@ -306,11 +310,13 @@ struct TimingInner {
     offset_changes: u64,
 
     dmabuf: u64,
+    /// Allocator `mem_type` names seen this interval, with a frame count each.
+    memory_types: Vec<(&'static str, u64)>,
     multi_memory: u64,
 }
 
 /// A per-interval view of the raw capture timing.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TimingSnapshot {
     pub count: u64,
 
@@ -342,6 +348,8 @@ pub struct TimingSnapshot {
     pub flags_nonzero: u64,
     pub offset_changes: u64,
     pub dmabuf: u64,
+    /// Allocator `mem_type` names seen this interval, with a frame count each.
+    pub memory_types: Vec<(&'static str, u64)>,
     pub multi_memory: u64,
 }
 
@@ -365,8 +373,14 @@ impl Timing {
             inner.start = Some(now);
         }
         inner.count += 1;
-        if info.dmabuf {
+        if info.memory_types.contains(&"dmabuf") {
             inner.dmabuf += 1;
+        }
+        for name in &info.memory_types {
+            match inner.memory_types.iter_mut().find(|(seen, _)| seen == name) {
+                Some((_, count)) => *count += 1,
+                None => inner.memory_types.push((*name, 1)),
+            }
         }
         if info.n_memory > 1 {
             inner.multi_memory += 1;
@@ -491,7 +505,8 @@ impl Timing {
             };
             Some(format!(
                 "usm-host: raw-buf #{:06} t={:.6}s arr_dt={} pts_dt={} drift={} \
-                 pts={} dts={} dur={} flags=0x{:x} off={} off_end={} mem={} dmabuf={} size={}",
+                 pts={} dts={} dur={} flags=0x{:x} off={} off_end={} mem={} \
+                 mem-types=[{}] size={}",
                 inner.count,
                 elapsed,
                 fmt_ms(arrival_gap_us),
@@ -507,7 +522,7 @@ impl Timing {
                 fmt_count(info.offset),
                 fmt_count(info.offset_end),
                 info.n_memory,
-                info.dmabuf,
+                info.memory_types.join(","),
                 info.size,
             ))
         } else {
@@ -548,6 +563,7 @@ impl Timing {
             flags_nonzero: inner.flags_nonzero,
             offset_changes: inner.offset_changes,
             dmabuf: inner.dmabuf,
+            memory_types: inner.memory_types.clone(),
             multi_memory: inner.multi_memory,
         };
 
@@ -578,6 +594,7 @@ impl Timing {
         inner.flags_nonzero = 0;
         inner.offset_changes = 0;
         inner.dmabuf = 0;
+        inner.memory_types.clear();
         inner.multi_memory = 0;
         snapshot
     }
@@ -622,9 +639,20 @@ pub fn timing_text(snapshot: &TimingSnapshot) -> String {
             snapshot.dur_avg_ms, snapshot.dur_min_ms, snapshot.dur_max_ms
         )
     };
+    let memory = if snapshot.memory_types.is_empty() {
+        "n/a".to_string()
+    } else {
+        snapshot
+            .memory_types
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
         "n={} arr {} | pts {} (eq {}, back {}, none {}) | drift {} | dur {} \
-         (none {}, zero {}) | flags {}, off-jumps {}, dmabuf {}/{}, multi-mem {}",
+         (none {}, zero {}) | flags {}, off-jumps {}, dmabuf {}/{}, memory {}, \
+         multi-mem {}",
         snapshot.count,
         arrival,
         pts,
@@ -639,6 +667,7 @@ pub fn timing_text(snapshot: &TimingSnapshot) -> String {
         snapshot.offset_changes,
         snapshot.dmabuf,
         snapshot.count,
+        memory,
         snapshot.multi_memory
     )
 }
@@ -699,7 +728,7 @@ mod tests {
             offset_end: None,
             size: 10,
             n_memory: 1,
-            dmabuf: true,
+            memory_types: vec!["dmabuf"],
         }
     }
 
@@ -718,11 +747,29 @@ mod tests {
         assert_eq!(snapshot.dur_samples, 3);
         assert!((snapshot.dur_avg_ms - 16.666).abs() < 0.01);
         assert_eq!(snapshot.dmabuf, 3);
+        assert_eq!(snapshot.memory_types, vec![("dmabuf", 3)]);
         assert_eq!(snapshot.no_pts, 0);
 
         let second = timing.take();
         assert_eq!(second.count, 0);
         assert_eq!(second.drift_samples, 0);
+        assert!(second.memory_types.is_empty());
+    }
+
+    #[test]
+    fn system_memory_is_not_reported_as_dmabuf() {
+        let timing = Timing::new();
+        let mut info = buffer(Some(1_000_000_000), Some(16_666_667));
+        // A `dmabuf` filter can still be matched by a stream that delivers
+        // MemFd/SHM buffers; the allocator name is what the probe saw.
+        info.memory_types = vec!["fd"];
+        timing.record(info);
+
+        let snapshot = timing.take();
+        assert_eq!(snapshot.dmabuf, 0);
+        assert_eq!(snapshot.memory_types, vec![("fd", 1)]);
+        assert!(timing_text(&snapshot).contains("dmabuf 0/1"));
+        assert!(timing_text(&snapshot).contains("memory fd=1"));
     }
 
     #[test]

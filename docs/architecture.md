@@ -207,8 +207,8 @@ PTS with the arrival time, which hides native timestamps;
 the source produced regular frames but the application dequeued them late or
 in bursts; matching irregular `arr` and `pts` means the compositor itself is
 irregular. `--trace-buffers N` prints the first N buffers with PTS, duration,
-flags, offset and memory type, and `--request-framerate N` tests whether a
-fixed-rate caps request changes delivery.
+flags, offset and the allocator memory type, and `--request-framerate N` caps
+the portal's production rate through `max-framerate`.
 
 ### 4.2 Conversion and encoding
 
@@ -226,7 +226,10 @@ Settings:
 | framerate | source (0/1) by default | `--encoder-framerate N` advertises a fixed rate |
 
 PipeWire is event-driven and negotiates `framerate=0/1`: it produces a new
-frame when the compositor produces one. That is legitimate variable-rate
+frame when the compositor produces one. The portal publishes its production
+ceiling separately, as `max-framerate=(fraction)[1/1, N/1]`; that is the field
+to constrain when a lower cap is wanted, because `framerate` stays `0/1` and a
+fixed value there cannot negotiate. This is legitimate variable-rate
 capture, but it also means an idle desktop can send very few frames. The
 encoder inherits the same rate, and the VA-API base encoder assumes 30 fps
 when it sees 0/1, so its CBR bit budget is sized for 30 fps. Use
