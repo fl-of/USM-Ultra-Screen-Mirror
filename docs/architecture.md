@@ -207,8 +207,11 @@ PTS with the arrival time, which hides native timestamps;
 the source produced regular frames but the application dequeued them late or
 in bursts; matching irregular `arr` and `pts` means the compositor itself is
 irregular. `--trace-buffers N` prints the first N buffers with PTS, duration,
-flags, offset and the allocator memory type, and `--request-framerate N` caps
-the portal's production rate through `max-framerate`.
+flags, offset, the allocator memory type and whether the buffer is `new` or a
+repeated/keepalive copy. `--request-framerate N` caps the portal's production
+rate through `max-framerate`; it is a ceiling, not a fixed cadence. The
+keepalive path is a `gst_buffer_copy` of the last buffer, so a repeat keeps
+the producer's offset (sequence) and memory but advances PTS.
 
 ### 4.2 Conversion and encoding
 

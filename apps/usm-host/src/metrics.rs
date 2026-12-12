@@ -309,6 +309,27 @@ struct TimingInner {
     flags_nonzero: u64,
     offset_changes: u64,
 
+    /// Buffers whose offset differs from the previous one: new capture content.
+    new_frames: u64,
+    /// Buffers repeating the previous offset: keepalive/copy, not new content.
+    repeated: u64,
+    /// Buffers with no offset, where new and repeated cannot be told apart.
+    no_offset: u64,
+
+    /// Arrival gaps between genuinely new frames.
+    unique_sum_us: u64,
+    unique_min_us: u64,
+    unique_max_us: u64,
+    unique_samples: u64,
+
+    /// Time from the last new frame to each repeated buffer.
+    repeat_sum_us: u64,
+    repeat_min_us: u64,
+    repeat_max_us: u64,
+    repeat_samples: u64,
+
+    last_new: Option<Instant>,
+
     dmabuf: u64,
     /// Allocator `mem_type` names seen this interval, with a frame count each.
     memory_types: Vec<(&'static str, u64)>,
@@ -347,6 +368,20 @@ pub struct TimingSnapshot {
 
     pub flags_nonzero: u64,
     pub offset_changes: u64,
+    /// Buffers carrying a new offset this interval.
+    pub new_frames: u64,
+    /// Buffers repeating the previous offset this interval.
+    pub repeated: u64,
+    /// Buffers without an offset, so uniqueness could not be measured.
+    pub no_offset: u64,
+    pub unique_samples: u64,
+    pub unique_avg_ms: f64,
+    pub unique_min_ms: f64,
+    pub unique_max_ms: f64,
+    pub repeat_samples: u64,
+    pub repeat_avg_ms: f64,
+    pub repeat_min_ms: f64,
+    pub repeat_max_ms: f64,
     pub dmabuf: u64,
     /// Allocator `mem_type` names seen this interval, with a frame count each.
     pub memory_types: Vec<(&'static str, u64)>,
@@ -476,14 +511,55 @@ impl Timing {
             }
         }
 
-        if let Some(offset) = info.offset {
-            if let Some(previous) = inner.last_offset {
-                if offset != previous.wrapping_add(1) {
-                    inner.offset_changes += 1;
-                }
+        // A new PipeWire buffer carries the producer's monotonically
+        // increasing spa_meta_header.seq as its offset; keepalive and copies
+        // repeat the last buffer, including its offset. That makes the offset
+        // the reliable way to separate new screen content from repeats.
+        let mut since_new_us = None;
+        let frame = match info.offset {
+            None => {
+                inner.no_offset += 1;
+                "unknown"
             }
-            inner.last_offset = Some(offset);
-        }
+            Some(offset) if inner.last_offset == Some(offset) => {
+                inner.repeated += 1;
+                if let Some(last_new) = inner.last_new {
+                    let us = now.duration_since(last_new).as_micros() as u64;
+                    since_new_us = Some(us);
+                    inner.repeat_sum_us += us;
+                    inner.repeat_samples += 1;
+                    if inner.repeat_min_us == 0 || us < inner.repeat_min_us {
+                        inner.repeat_min_us = us;
+                    }
+                    if us > inner.repeat_max_us {
+                        inner.repeat_max_us = us;
+                    }
+                }
+                "repeat"
+            }
+            Some(offset) => {
+                inner.new_frames += 1;
+                if let Some(last_new) = inner.last_new {
+                    let us = now.duration_since(last_new).as_micros() as u64;
+                    inner.unique_sum_us += us;
+                    inner.unique_samples += 1;
+                    if inner.unique_min_us == 0 || us < inner.unique_min_us {
+                        inner.unique_min_us = us;
+                    }
+                    if us > inner.unique_max_us {
+                        inner.unique_max_us = us;
+                    }
+                }
+                if let Some(previous) = inner.last_offset {
+                    if offset != previous.wrapping_add(1) {
+                        inner.offset_changes += 1;
+                    }
+                }
+                inner.last_new = Some(now);
+                inner.last_offset = Some(offset);
+                "new"
+            }
+        };
 
         let trace_line = if inner.trace_remaining > 0 {
             inner.trace_remaining -= 1;
@@ -506,7 +582,7 @@ impl Timing {
             Some(format!(
                 "usm-host: raw-buf #{:06} t={:.6}s arr_dt={} pts_dt={} drift={} \
                  pts={} dts={} dur={} flags=0x{:x} off={} off_end={} mem={} \
-                 mem-types=[{}] size={}",
+                 mem-types=[{}] frame={} since-new={} size={}",
                 inner.count,
                 elapsed,
                 fmt_ms(arrival_gap_us),
@@ -523,6 +599,8 @@ impl Timing {
                 fmt_count(info.offset_end),
                 info.n_memory,
                 info.memory_types.join(","),
+                frame,
+                fmt_ms(since_new_us),
                 info.size,
             ))
         } else {
@@ -562,6 +640,17 @@ impl Timing {
             dur_zero: inner.dur_zero,
             flags_nonzero: inner.flags_nonzero,
             offset_changes: inner.offset_changes,
+            new_frames: inner.new_frames,
+            repeated: inner.repeated,
+            no_offset: inner.no_offset,
+            unique_samples: inner.unique_samples,
+            unique_avg_ms: avg_ms(inner.unique_sum_us, inner.unique_samples),
+            unique_min_ms: inner.unique_min_us as f64 / 1000.0,
+            unique_max_ms: inner.unique_max_us as f64 / 1000.0,
+            repeat_samples: inner.repeat_samples,
+            repeat_avg_ms: avg_ms(inner.repeat_sum_us, inner.repeat_samples),
+            repeat_min_ms: inner.repeat_min_us as f64 / 1000.0,
+            repeat_max_ms: inner.repeat_max_us as f64 / 1000.0,
             dmabuf: inner.dmabuf,
             memory_types: inner.memory_types.clone(),
             multi_memory: inner.multi_memory,
@@ -593,6 +682,17 @@ impl Timing {
         inner.dur_zero = 0;
         inner.flags_nonzero = 0;
         inner.offset_changes = 0;
+        inner.new_frames = 0;
+        inner.repeated = 0;
+        inner.no_offset = 0;
+        inner.unique_sum_us = 0;
+        inner.unique_min_us = 0;
+        inner.unique_max_us = 0;
+        inner.unique_samples = 0;
+        inner.repeat_sum_us = 0;
+        inner.repeat_min_us = 0;
+        inner.repeat_max_us = 0;
+        inner.repeat_samples = 0;
         inner.dmabuf = 0;
         inner.memory_types.clear();
         inner.multi_memory = 0;
@@ -649,10 +749,34 @@ pub fn timing_text(snapshot: &TimingSnapshot) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let unique = if snapshot.unique_samples == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:.1}/{:.1}/{:.1} ms ({:.1} fps)",
+            snapshot.unique_avg_ms,
+            snapshot.unique_min_ms,
+            snapshot.unique_max_ms,
+            if snapshot.unique_avg_ms > 0.0 {
+                1000.0 / snapshot.unique_avg_ms
+            } else {
+                0.0
+            }
+        )
+    };
+    let repeat = if snapshot.repeat_samples == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:.1}/{:.1}/{:.1} ms",
+            snapshot.repeat_avg_ms, snapshot.repeat_min_ms, snapshot.repeat_max_ms
+        )
+    };
     format!(
         "n={} arr {} | pts {} (eq {}, back {}, none {}) | drift {} | dur {} \
          (none {}, zero {}) | flags {}, off-jumps {}, dmabuf {}/{}, memory {}, \
-         multi-mem {}",
+         multi-mem {} | new {}/{} (repeat {}, unknown {}), unique-gap {}, \
+         repeat-at {}",
         snapshot.count,
         arrival,
         pts,
@@ -668,7 +792,13 @@ pub fn timing_text(snapshot: &TimingSnapshot) -> String {
         snapshot.dmabuf,
         snapshot.count,
         memory,
-        snapshot.multi_memory
+        snapshot.multi_memory,
+        snapshot.new_frames,
+        snapshot.count,
+        snapshot.repeated,
+        snapshot.no_offset,
+        unique,
+        repeat
     )
 }
 
@@ -770,6 +900,44 @@ mod tests {
         assert_eq!(snapshot.memory_types, vec![("fd", 1)]);
         assert!(timing_text(&snapshot).contains("dmabuf 0/1"));
         assert!(timing_text(&snapshot).contains("memory fd=1"));
+    }
+
+    #[test]
+    fn repeated_offsets_are_not_new_frames() {
+        let timing = Timing::new();
+        for offset in [Some(0), Some(0), Some(1), Some(1), Some(1), Some(2)] {
+            let mut info = buffer(Some(1_000_000_000), Some(8_333_333));
+            info.offset = offset;
+            timing.record(info);
+        }
+
+        let snapshot = timing.take();
+        assert_eq!(snapshot.count, 6);
+        assert_eq!(snapshot.new_frames, 3);
+        assert_eq!(snapshot.repeated, 3);
+        assert_eq!(snapshot.no_offset, 0);
+        assert_eq!(snapshot.unique_samples, 2);
+        assert_eq!(snapshot.repeat_samples, 3);
+        let text = timing_text(&snapshot);
+        assert!(text.contains("new 3/6 (repeat 3"), "{text}");
+        assert!(text.contains("unique-gap"), "{text}");
+    }
+
+    #[test]
+    fn advancing_offsets_are_new_even_with_zero_flags() {
+        let timing = Timing::new();
+        // Buffer flags are not a reliable repeat signal: some sources deliver
+        // fresh buffers with flags=0, while a keepalive copy also clears them.
+        for offset in [Some(0), Some(1), Some(2)] {
+            let mut info = buffer(Some(1_000_000_000), Some(16_666_667));
+            info.offset = offset;
+            info.flags = 0;
+            timing.record(info);
+        }
+
+        let snapshot = timing.take();
+        assert_eq!(snapshot.new_frames, 3);
+        assert_eq!(snapshot.repeated, 0);
     }
 
     #[test]

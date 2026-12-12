@@ -77,7 +77,9 @@ struct Args {
     queue_buffers: u32,
 
     /// PipeWire keepalive interval in ms (0 disables). A non-zero value makes
-    /// an idle desktop produce one frame per interval.
+    /// an idle desktop repeat the last captured buffer (same memory and
+    /// offset, fresh PTS) instead of leaving a gap. Keep it above the normal
+    /// capture interval, or every ordinary gap becomes a duplicate.
     #[arg(long, default_value_t = 0)]
     keepalive_ms: u32,
 

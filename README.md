@@ -141,7 +141,7 @@ Useful flags:
 | `--width/--height` | host | force a capture size (scaled on the GPU) |
 | `--encoder-framerate <fps>` | host | advertise a fixed rate to the encoder / pace file replay (default 0 = source, files 60) |
 | `--queue-buffers <n>` | host | bounded pre-encoder queue; oldest input frames are dropped first (default 2) |
-| `--keepalive-ms <ms>` | host | ask PipeWire for an idle keepalive frame every N ms (default 0 = off) |
+| `--keepalive-ms <ms>` | host | repeat the last buffer with a fresh PTS after N ms of idle (default 0 = off; repeats keep the old offset) |
 | `--no-dmabuf` | host | use shared memory instead of DMA-BUF |
 | `--stats-interval <s>` | both | seconds between diagnostic blocks (default 2) |
 | `--sink auto\|direct\|convert\|gl\|software\|fake` | client | display path (default `auto`; use `convert` on the Chromebook) |

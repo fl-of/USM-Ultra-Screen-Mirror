@@ -473,7 +473,10 @@ usm-host --capture-only --native-timestamps --no-dmabuf --stats-interval 1 \
 # 6. Fill compositor idle gaps: pipewiresrc repeats its last buffer with a
 #    fresh PTS when no new frame arrives within keepalive-time. The repeat
 #    keeps the original memory, so the `memory` field must stay `dmabuf`.
-usm-host --capture-only --native-timestamps --keepalive-ms 16 \
+#    16 ms is deliberately aggressive for diagnosis: it will also duplicate
+#    the normal 22.3 ms production gaps. Use 50-100 ms to fill only the long
+#    idle gaps without adding routine duplicates.
+usm-host --capture-only --native-timestamps --keepalive-ms 50 \
   --stats-interval 1 2>&1 | tee /tmp/usm-capture-keepalive.log
 
 # 7. Full real path. `appsink pull-block` is the only place the application
@@ -517,6 +520,12 @@ That is exactly the 34–69 fps envelope measured on the Lenovo. The
 - `pts` gaps cluster at **14.5 / 16.6 / 28.4 ms**, not at a flat 16.7 ms, and
 - `arr` gaps match `pts` gaps, with a drift span of only a few milliseconds.
 
+Measured on the Lenovo, the timer is only a lower bound: a screencopy
+completes on the next output commit, so the cadence is further quantised to
+one or two 11.17 ms refreshes (**~11.1 / ~22.3 ms**), even with a 60 fps
+`max-framerate`. The portal timer explains why the loop does not run faster
+than its target; the commit grid explains the actual gap sizes.
+
 If that holds, PipeWire is delivering exactly what the compositor produced,
 the application is not the bottleneck, and **no sender-side change can raise
 the capture rate**: the copy itself is the limit. The options are then to
@@ -536,7 +545,8 @@ capture-only raw 40.9 fps [24.8/17.1/44.8 ms], conv-in ..., queue-drops≈0
 capture-only timing n=82 arr 24.4/3.1/61.0 ms, <5ms 12 | pts 16.7/16.7/16.7 ms
   (eq 0, back 0, none 0) | drift -4.0..+1.0 ms span 5.0 | dur 16.7/16.7/16.7 ms
   (none 0, zero 0) | flags 0, off-jumps 0, dmabuf 82/82, memory dmabuf=82,
-  multi-mem 0
+  multi-mem 0 | new 78/82 (repeat 4, unknown 0), unique-gap 17.2/11.0/44.8 ms
+  (58.1 fps), repeat-at 3.1/2.4/3.7 ms
 ```
 
 Interpretation:
@@ -567,19 +577,38 @@ Interpretation:
   and must not be compared with `mem_type`: the allocator name is the lower-case
   `dmabuf`. `memory fd=…` means the source delivered MemFd/SHM buffers (the
   portal's SHM fallback), so the zero-copy assumption no longer holds.
+- **`new`, `repeat`, `unique-gap`, `repeat-at`.** PipeWire puts its
+  monotonically increasing `spa_meta_header.seq` in `GST_BUFFER_OFFSET`, so a
+  buffer whose `off` equals the previous one is not new screen content: it is
+  a keepalive copy (or pipewiresrc's starvation copy of the same pool buffer).
+  `new 78/82` means 78 of 82 buffers were new; `unique-gap` is the cadence of
+  genuinely new frames only, `repeat-at` is how long each repeat was sent after
+  the last new frame. `raw` fps counts deliveries, not unique frames; only
+  `unique-gap`/`new` tells you the real content rate. A keepalive copy also
+  loses mini-object flags (`flags=0x0`), which corroborates a repeated `off`,
+  but flags alone are not proof: some sources deliver fresh buffers with
+  `flags=0x0`.
 - **`--request-framerate 60` sets `max-framerate`, not `framerate`.** A
   screencast portal publishes `framerate=0/1` (variable) and
   `max-framerate=(fraction)[1/1, N/1]`. A fixed `framerate=60/1` cannot
   intersect `0/1`, so negotiation fails with `not-negotiated`; the portal
-  reads `max-framerate` back and paces its copies to it. If `raw` and `pts`
-  are unchanged at the same value, the portal/compositor was already at or
-  below the requested cap.
+  reads `max-framerate` back and paces its copies to it. `max-framerate` is a
+  *ceiling*, not a rate: the portal still copies only when the compositor has
+  a frame, so an idle desktop produces nothing. On the 89.51 Hz panel a 60 fps
+  ceiling yields one copy per refresh whenever possible and two refreshes
+  otherwise, so the unique cadence is quantised to ~11.17/22.34 ms rather than
+  a flat 16.67 ms.
 - **`raw` 60 fps on `--test-source` but low/spiky on the real desktop:**
   PipeWire/compositor delivery is the limiter. The mirror can only be as
   smooth as `raw`; forcing 60 fps with `videorate` only duplicates frames.
-  `--keepalive-ms 16` duplicates the *last captured frame* upstream of the
-  conversion, with a fresh PTS, which fills idle gaps without changing the
-  memory type.
+  `--keepalive-ms` repeats the *last captured buffer* upstream of the
+  conversion with a fresh PTS and the same memory. The repeat is a
+  `gst_buffer_copy` of the last buffer, so it keeps the original `off`
+  (the sequence number) and drops the flags; `new/repeat` in the timing line
+  shows exactly how many were repeats. Keepalive does not invent new pixels,
+  but it is not free: a keepalive shorter than the source's normal cadence
+  turns every ordinary gap into a duplicate (16 ms on a 22.3 ms gap), so use
+  50-100 ms to fill only idle gaps.
 - **`raw` fine but `conv-in`/`enc-in` low and the queue at its limit:**
   encoding is behind; input drops are safe but `--queue-buffers` and
   `--encoder-framerate` change the behaviour.
@@ -622,12 +651,49 @@ xdg-desktop-portal-hyprland, GStreamer 1.28.9, pipewiresrc from PipeWire
    queued frames. The cadence is the portal's pacing
    (`copy_time + ≥6 ms`, quantised to 11.17 ms refreshes) plus periods where
    the compositor produced no new frame at all.
-4. **What is left is idle compositor time, not copy scheduling.** On an idle
+4. **`--request-framerate 60` is honoured, but it is only a ceiling.** The
+   fixed build negotiates `framerate=0/1, max-framerate=60/1`; the caps line
+   proves negotiation, and xdph reads the negotiated value back into
+   `sharingData.framerate` (its source sets it from `max_framerate`). The
+   absence of `not-negotiated` confirms the fix. Production still misses the
+   11.17 ms commit grid: the measured unique gaps are ~11.1 and ~22.3 ms, mean
+   ~17.7 ms (56.6 unique fps), not a flat 16.67 ms. 60 does not divide
+   89.51 Hz, so a 60 fps target on this panel is fundamentally a mixture of
+   1-refresh and 2-refresh updates. The reported 53-63 fps envelopes match
+   that mixture; the 3-4 fps intervals are idle/no-damage time.
+5. **Keepalive is a repeat, not new content, and it is identifiable.**
+   `keepalive-time` copies `last_buffer` with `gst_buffer_copy`, then advances
+   PTS/DTS by the clock elapsed since the last real dequeue. The copy keeps
+   `GST_BUFFER_OFFSET` (the producer's `spa_meta_header.seq`) and the same
+   memory, but loses mini-object flags (`flags=0x0`). In the 120-buffer
+   keepalive run: 77 new offsets, 43 repeats, every repeat `flags=0x0`, every
+   repeat still `mem-types=[dmabuf]`; received rate 88.6 buffers/s but unique
+   rate 56.6 fps. With `keepalive-time=16 ms` and normal 22.3 ms production
+   gaps, a duplicate is inserted in almost every ordinary gap: the real frame
+   then follows 2.7-4.5 ms after the keepalive, leaving another ~18.6 ms
+   before the next new frame. That is worse than no keepalive for smoothness;
+   16 ms is a diagnostic value, not a production setting.
+6. **`duration` is the requested/negotiated rate, not the delivered rate.**
+   The `--request-framerate 60` run prints `dur=16.667ms` on every buffer
+   including irregular ones; the keepalive run (no cap, portal default 120)
+   prints `dur=8.333ms` on every buffer while delivering ~56.6 unique fps.
+   Only `arr_dt`, `pts_dt`, `unique-gap` and `new/repeat` describe the real
+   cadence; `dur` must not be used as evidence of a steady stream.
+7. **What is left is idle compositor time, not copy scheduling.** On an idle
    desktop screencopy waits for the next rendered frame, so a multi-hundred-
-   millisecond gap is expected and is not a stall. `--keepalive-ms 16` makes
-   pipewiresrc repeat the last buffer (same memory, fresh PTS) during those
-   gaps, giving the encoder and the receiver a continuous 60 fps cadence
-   without inventing pixels.
+   millisecond gap is expected and is not a stall. The distinguishing
+   experiment is to force continuous damage (play a video or scroll a window)
+   and rerun: if the long gaps disappear and unique-gap clusters on the
+   11.17 ms grid, the gap was idle compositor time, not PipeWire or the app.
+8. **The smallest route to a steady 60 fps is to remove the refresh beat, not
+   to add rate conversion.** eDP-1 advertises 1366x768@60.00 Hz (the active
+   mode is the custom 89.51 Hz mode). At 60.00 Hz the commit grid is 16.67 ms,
+   which matches a 60 fps portal period, so the portal can catch one commit per
+   cycle with no duplicates and no extra CPU. `videorate`/keepalive would
+   instead duplicate or drop frames to hide the 89.51/60 mismatch. The
+   experiment: switch the panel to 60 Hz, rerun capture-only with
+   `--trace-buffers`, and check that `unique-gap` collapses to a tight
+   ~16.7 ms with `repeat 0`.
 
 None of these numbers, by themselves, prove end-to-end smoothness. The
 acceptance test remains the optical one (phone filming both screens), because
