@@ -127,6 +127,46 @@ recovery. See [docs/architecture.md §6](docs/architecture.md) for the fields.
 Two UDP ports are used: **47800** for discovery and control (`HELLO`,
 `HELLO-ACK`, keyframe requests) and **47801** for the video stream.
 
+## Launchers (double-click)
+
+Two small Bash launchers remove the terminal typing:
+
+| Script | Machine | What it does |
+|---|---|---|
+| `usm-host.sh` | **Lenovo** (sender) | asks for the Chromebook IP, switches eDP-1 to 60 Hz if needed, runs `usm-host`, then restores the display |
+| `usm-client.sh` | **ASUS Chromebook** (receiver) | asks for the Lenovo IP and runs `usm-client --sink convert` |
+
+Build the release binaries first (each machine needs its own checkout and
+binary; the repository paths do not have to match):
+
+```sh
+cargo build --release
+```
+
+Then make the launchers executable once per checkout:
+
+```sh
+chmod +x usm-host.sh usm-client.sh
+```
+
+Launch them by double-clicking in the file manager. If your file manager asks,
+choose **Run in Terminal** / **Execute**. When the script is already running
+in a terminal it runs directly; when it is launched by a double-click it finds
+an installed terminal (kitty, foot, alacritty, xfce4-terminal, konsole,
+gnome-terminal or xterm) and opens the script there. No terminal is spawned
+twice.
+
+Both devices must be on the **same local network**. Enter the other machine's
+IPv4 address when prompted (for example `192.168.1.48` on the Lenovo,
+`192.168.1.77` on the Chromebook). The Lenovo will ask the XDG portal which
+screen to share — approve it.
+
+The sender launcher changes the monitor **at runtime only**
+(`hyprctl keyword monitor`); it never edits `~/.config/hypr`. It saves the
+original mode, position and scale, and restores them when `usm-host` exits,
+including on Ctrl+C or a termination signal. The receiver launcher never
+changes the Chromebook's refresh rate.
+
 Useful flags:
 
 | Flag | Binary | Meaning |
