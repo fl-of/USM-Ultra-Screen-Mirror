@@ -338,6 +338,14 @@ fn main() -> Result<()> {
                 };
                 eprintln!("usm-host: {what} is {caps}");
             }
+            if let Some(encoder) = &parts.encoder {
+                if let Some(caps) = encoder
+                    .static_pad("sink")
+                    .and_then(|pad| pad.current_caps().map(|c| c.to_owned()))
+                {
+                    eprintln!("usm-host: encoder input is {caps}");
+                }
+            }
             caps_printed = true;
         }
 
@@ -965,18 +973,8 @@ fn build_pipeline(stream: Option<&PortalStream>, args: &Args, dmabuf: bool) -> R
 
     let post = gst::ElementFactory::make("vapostproc").build()?;
 
-    let mut out_caps = gst::Caps::builder("video/x-raw").field("format", "NV12");
-    if let (Some(w), Some(h)) = (args.width, args.height) {
-        out_caps = out_caps.field("width", w as i32).field("height", h as i32);
-    }
-    if args.encoder_framerate > 0 {
-        out_caps = out_caps.field(
-            "framerate",
-            gst::Fraction::new(args.encoder_framerate as i32, 1),
-        );
-    }
     let caps = gst::ElementFactory::make("capsfilter")
-        .property("caps", out_caps.build())
+        .property("caps", post_converter_caps(dmabuf, args.width, args.height))
         .build()?;
 
     let encoder = gst::ElementFactory::make("vah264enc")
@@ -985,6 +983,9 @@ fn build_pipeline(stream: Option<&PortalStream>, args: &Args, dmabuf: bool) -> R
         .property_from_str("rate-control", "cbr")
         .property("target-usage", 7u32)
         .build()?;
+    if args.encoder_framerate > 0 {
+        attach_encoder_framerate(&encoder, args.encoder_framerate)?;
+    }
 
     let parse = gst::ElementFactory::make("h264parse")
         .property("config-interval", -1i32)
@@ -1072,6 +1073,82 @@ fn apply_keepalive(src: &gst::Element, keepalive_ms: u32) {
     } else {
         eprintln!("usm-host: pipewiresrc has no keepalive-time property; ignoring");
     }
+}
+
+/// Caps requested from `vapostproc` on the way to the encoder.
+///
+/// The DMA-BUF path asks for DMA-BUF NV12 (`DMA_DRM` with `drm-format=NV12`)
+/// so the converter does not download frames to system memory before the
+/// encoder. The shared-memory fallback keeps plain SystemMemory NV12.
+///
+/// Frame rate is deliberately not a field here. `pipewiresrc` publishes
+/// `framerate=0/1` with a `max-framerate` ceiling, and a fixed `framerate`
+/// would propagate back through `vapostproc` and make source negotiation
+/// empty. `attach_encoder_framerate` advertises the rate at the encoder only.
+fn post_converter_caps(dmabuf: bool, width: Option<u32>, height: Option<u32>) -> gst::Caps {
+    let mut caps = if dmabuf {
+        gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .field("format", "DMA_DRM")
+            .field("drm-format", "NV12")
+            .build()
+    } else {
+        gst::Caps::builder("video/x-raw")
+            .features(["memory:SystemMemory"])
+            .field("format", "NV12")
+            .build()
+    };
+    if let (Some(w), Some(h)) = (width, height) {
+        let structure = caps
+            .make_mut()
+            .structure_mut(0)
+            .expect("caps built above always has one structure");
+        structure.set("width", w as i32);
+        structure.set("height", h as i32);
+    }
+    caps
+}
+
+/// Build an encoder-bound CAPS event with `framerate` set, without touching
+/// the upstream caps event. Returns `None` for any other event.
+fn rewrite_caps_framerate(event: &gst::Event, framerate: u32) -> Option<gst::Event> {
+    let gst::EventView::Caps(caps_event) = event.view() else {
+        return None;
+    };
+    let mut caps = caps_event.caps_owned();
+    {
+        let caps_ref = caps.make_mut();
+        for structure in caps_ref.iter_mut() {
+            structure.set("framerate", gst::Fraction::new(framerate as i32, 1));
+        }
+    }
+    Some(
+        gst::event::Caps::builder(&caps)
+            .seqnum(event.seqnum())
+            .running_time_offset(event.running_time_offset())
+            .build(),
+    )
+}
+
+/// Advertise `framerate` to the encoder by rewriting CAPS events on its sink
+/// pad. Upstream negotiation stays at the source's own rate (usually `0/1`),
+/// so no converter or frame duplication is introduced.
+fn attach_encoder_framerate(encoder: &gst::Element, framerate: u32) -> Result<()> {
+    let pad = encoder
+        .static_pad("sink")
+        .ok_or_else(|| anyhow!("encoder has no sink pad"))?;
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(rewritten) = info
+            .event()
+            .and_then(|event| rewrite_caps_framerate(event, framerate))
+        {
+            if let Some(event) = info.event_mut() {
+                *event = rewritten;
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
 }
 
 fn start_and_check(pipeline: &gst::Pipeline) -> Result<()> {
@@ -1222,14 +1299,22 @@ fn print_negotiated_caps(src: &gst::Element, post: &gst::Element) {
 /// the sink pad, which is exactly what `GstBaseEncoder` (and therefore
 /// `vah264enc`) listens for. The upstream variant would be rejected by the
 /// pad with "sending custom-upstream event in wrong direction".
+///
+/// `send_event` takes the sink pad's stream lock, which the encoder's
+/// streaming thread can hold while blocked on a full `appsink` (backpressure).
+/// Dispatch from GStreamer's async helper so the main loop stays free to pull
+/// encoded frames and unblock it instead of deadlocking the event against the
+/// pull it is waiting for.
 fn force_keyframe(encoder: &gst::Element) {
-    let event = gstreamer_video::DownstreamForceKeyUnitEvent::builder()
-        .all_headers(true)
-        .count(1)
-        .build();
-    if !encoder.send_event(event) {
-        eprintln!("usm-host: encoder ignored the keyframe request");
-    }
+    encoder.call_async(|encoder| {
+        let event = gstreamer_video::DownstreamForceKeyUnitEvent::builder()
+            .all_headers(true)
+            .count(1)
+            .build();
+        if !encoder.send_event(event) {
+            eprintln!("usm-host: encoder ignored the keyframe request");
+        }
+    });
 }
 
 fn require_element(name: &str, hint: &str) -> Result<()> {
@@ -1409,5 +1494,376 @@ mod tests {
         let old_request =
             gst::Caps::from_str("video/x-raw(memory:DMABuf), framerate=(fraction)60/1").unwrap();
         assert!(portal.intersect(&old_request).is_empty());
+    }
+
+    #[test]
+    fn post_converter_caps_preserve_memory_and_never_fix_framerate() {
+        gst::init().unwrap();
+
+        for (dmabuf, expected_feature, text_checks) in [
+            (
+                true,
+                "memory:DMABuf",
+                vec!["format=(string)DMA_DRM", "drm-format=(string)NV12"],
+            ),
+            (false, "memory:SystemMemory", vec!["format=(string)NV12"]),
+        ] {
+            let caps = post_converter_caps(dmabuf, None, None);
+            let text = caps.to_string();
+            assert!(
+                caps.features(0).unwrap().contains(expected_feature),
+                "{text}"
+            );
+            for expected in text_checks {
+                assert!(text.contains(expected), "{text}");
+            }
+            let structure = caps.structure(0).unwrap();
+            assert!(
+                structure.get::<gst::Fraction>("framerate").is_err(),
+                "{text}"
+            );
+            assert!(
+                structure.get::<gst::Fraction>("max-framerate").is_err(),
+                "{text}"
+            );
+
+            let sized = post_converter_caps(dmabuf, Some(1280), Some(720));
+            let structure = sized.structure(0).unwrap();
+            assert_eq!(structure.get::<i32>("width").unwrap(), 1280);
+            assert_eq!(structure.get::<i32>("height").unwrap(), 720);
+            assert!(structure.get::<gst::Fraction>("framerate").is_err());
+        }
+    }
+
+    #[test]
+    fn encoder_caps_rewrite_keeps_upstream_caps_untouched() {
+        gst::init().unwrap();
+
+        for (caps_text, feature) in [
+            (
+                "video/x-raw(memory:DMABuf), format=(string)DMA_DRM, \
+                 drm-format=(string)NV12, width=(int)1366, height=(int)768, \
+                 framerate=(fraction)0/1, max-framerate=(fraction)60/1",
+                "memory:DMABuf",
+            ),
+            (
+                "video/x-raw(memory:SystemMemory), format=(string)NV12, \
+                 width=(int)1366, height=(int)768, framerate=(fraction)0/1, \
+                 max-framerate=(fraction)60/1",
+                "memory:SystemMemory",
+            ),
+        ] {
+            let original = gst::Caps::from_str(caps_text).unwrap();
+            let event = gst::event::Caps::new(&original);
+
+            let rewritten = rewrite_caps_framerate(&event, 60).expect("CAPS event is rewritten");
+            let rewritten_caps = match rewritten.view() {
+                gst::EventView::Caps(caps) => caps.caps_owned(),
+                _ => panic!("rewritten event is not a CAPS event"),
+            };
+            assert_eq!(rewritten.seqnum(), event.seqnum());
+            assert_eq!(
+                rewritten_caps
+                    .structure(0)
+                    .unwrap()
+                    .get::<gst::Fraction>("framerate")
+                    .unwrap(),
+                gst::Fraction::new(60, 1)
+            );
+            assert!(rewritten_caps.features(0).unwrap().contains(feature));
+            assert!(rewritten_caps
+                .structure(0)
+                .unwrap()
+                .value("max-framerate")
+                .is_ok());
+
+            // The upstream caps event must keep PipeWire's variable rate.
+            assert_eq!(
+                original
+                    .structure(0)
+                    .unwrap()
+                    .get::<gst::Fraction>("framerate")
+                    .unwrap(),
+                gst::Fraction::new(0, 1)
+            );
+        }
+
+        let non_caps = gst::event::Eos::new();
+        assert!(rewrite_caps_framerate(&non_caps, 60).is_none());
+    }
+
+    fn wait_for_caps(pad: &gst::Pad, timeout: Duration) -> gst::Caps {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(caps) = pad.current_caps() {
+                return caps.to_owned();
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for caps on pad {}", pad.name());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn bus_error(pipeline: &gst::Pipeline) -> Option<String> {
+        let bus = pipeline.bus()?;
+        while let Some(message) = bus.pop() {
+            if let gst::MessageView::Error(error) = message.view() {
+                return Some(format!(
+                    "{} ({})",
+                    error.error(),
+                    error.debug().unwrap_or_default()
+                ));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn synthetic_build_pipeline_negotiates_both_memories_and_rates() {
+        gst::init().unwrap();
+        if ["vapostproc", "vah264enc", "h264parse"]
+            .iter()
+            .any(|name| gst::ElementFactory::find(name).is_none())
+        {
+            eprintln!("skipping synthetic pipeline test: VA-API encoder elements are missing");
+            return;
+        }
+
+        for dmabuf in [true, false] {
+            for encoder_framerate in [0u32, 60] {
+                let extra: Vec<&str> = if dmabuf {
+                    Vec::new()
+                } else {
+                    vec!["--no-dmabuf"]
+                };
+                let mut argv = vec!["usm-host".to_string(), "--test-source".to_string()];
+                argv.extend(extra.iter().map(|arg| (*arg).to_string()));
+                if encoder_framerate > 0 {
+                    argv.push("--encoder-framerate".to_string());
+                    argv.push(encoder_framerate.to_string());
+                }
+                let args = Args::parse_from(argv);
+                let parts = build_pipeline(None, &args, dmabuf).unwrap();
+                let encoder = parts.encoder.as_ref().unwrap();
+                let sink_pad = encoder.static_pad("sink").unwrap();
+
+                parts.pipeline.set_state(gst::State::Playing).unwrap();
+                let caps = wait_for_caps(&sink_pad, Duration::from_secs(3));
+                if let Some(error) = bus_error(&parts.pipeline) {
+                    panic!("dmabuf={dmabuf} encoder_framerate={encoder_framerate}: {error}");
+                }
+
+                let text = caps.to_string();
+                let structure = caps.structure(0).unwrap();
+                // --test-source is fixed at 60 fps; a requested encoder rate
+                // must still be advertised at the encoder input.
+                assert_eq!(
+                    structure.get::<gst::Fraction>("framerate").unwrap(),
+                    gst::Fraction::new(60, 1),
+                    "{text}"
+                );
+                if dmabuf {
+                    assert!(
+                        caps.features(0).unwrap().contains("memory:DMABuf"),
+                        "{text}"
+                    );
+                    assert!(text.contains("format=(string)DMA_DRM"), "{text}");
+                    assert!(text.contains("drm-format=(string)NV12"), "{text}");
+                } else {
+                    assert!(
+                        caps.features(0).unwrap().contains("memory:SystemMemory"),
+                        "{text}"
+                    );
+                    assert!(text.contains("format=(string)NV12"), "{text}");
+                    assert!(!text.contains("DMA_DRM"), "{text}");
+                }
+
+                parts.pipeline.set_state(gst::State::Null).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn variable_rate_source_negotiates_and_keeps_zero_framerates_upstream() {
+        use gst::prelude::*;
+
+        gst::init().unwrap();
+        if ["vapostproc", "vah264enc", "h264parse"]
+            .iter()
+            .any(|name| gst::ElementFactory::find(name).is_none())
+        {
+            eprintln!("skipping synthetic pipeline test: VA-API encoder elements are missing");
+            return;
+        }
+
+        for dmabuf in [true, false] {
+            for encoder_framerate in [0u32, 60] {
+                let pipeline = gst::Pipeline::new();
+                let make = |name: &str| gst::ElementFactory::make(name).build().unwrap();
+                let src = gst::ElementFactory::make("videotestsrc")
+                    .property("num-buffers", 5i32)
+                    .property("is-live", false)
+                    .build()
+                    .unwrap();
+                // Mirror the portal's caps: variable framerate and a max rate.
+                let source_filter = gst::ElementFactory::make("capsfilter")
+                    .property(
+                        "caps",
+                        gst::Caps::from_str(
+                            "video/x-raw, format=(string)BGRA, width=(int)1366, \
+                             height=(int)768, framerate=(fraction)0/1, \
+                             max-framerate=(fraction)[1/1, 60/1]",
+                        )
+                        .unwrap(),
+                    )
+                    .build()
+                    .unwrap();
+                let queue = gst::ElementFactory::make("queue")
+                    .property_from_str("leaky", "downstream")
+                    .property("max-size-buffers", 2u32)
+                    .property("max-size-bytes", 0u32)
+                    .property("max-size-time", 0u64)
+                    .build()
+                    .unwrap();
+                let post = make("vapostproc");
+                let post_caps_filter = gst::ElementFactory::make("capsfilter")
+                    .property("caps", post_converter_caps(dmabuf, None, None))
+                    .build()
+                    .unwrap();
+                let encoder = gst::ElementFactory::make("vah264enc")
+                    .property("bitrate", 8000u32)
+                    .property("key-int-max", 60u32)
+                    .property_from_str("rate-control", "cbr")
+                    .property("target-usage", 7u32)
+                    .build()
+                    .unwrap();
+                if encoder_framerate > 0 {
+                    attach_encoder_framerate(&encoder, encoder_framerate).unwrap();
+                }
+                let parse = make("h264parse");
+                let sink = gst::ElementFactory::make("fakesink")
+                    .property("sync", false)
+                    .build()
+                    .unwrap();
+                let elements = vec![
+                    src,
+                    source_filter.clone(),
+                    queue,
+                    post.clone(),
+                    post_caps_filter,
+                    encoder.clone(),
+                    parse,
+                    sink,
+                ];
+                for element in &elements {
+                    pipeline.add(element).unwrap();
+                }
+                gst::Element::link_many(&elements).unwrap();
+
+                pipeline.set_state(gst::State::Playing).unwrap();
+                let bus = pipeline.bus().unwrap();
+                let message = bus
+                    .timed_pop_filtered(
+                        Some(gst::ClockTime::from_seconds(5)),
+                        &[gst::MessageType::Error, gst::MessageType::Eos],
+                    )
+                    .expect("synthetic pipeline finished before timeout");
+                if let gst::MessageView::Error(error) = message.view() {
+                    panic!(
+                        "dmabuf={dmabuf} encoder_framerate={encoder_framerate}: {} ({})",
+                        error.error(),
+                        error.debug().unwrap_or_default()
+                    );
+                }
+
+                let source_caps = source_filter
+                    .static_pad("src")
+                    .unwrap()
+                    .current_caps()
+                    .expect("source caps negotiated")
+                    .to_owned();
+                let converted_caps = post
+                    .static_pad("src")
+                    .unwrap()
+                    .current_caps()
+                    .expect("converted caps negotiated")
+                    .to_owned();
+                let encoder_caps = encoder
+                    .static_pad("sink")
+                    .unwrap()
+                    .current_caps()
+                    .expect("encoder input caps negotiated")
+                    .to_owned();
+
+                let source_structure = source_caps.structure(0).unwrap();
+                assert_eq!(
+                    source_structure.get::<gst::Fraction>("framerate").unwrap(),
+                    gst::Fraction::new(0, 1),
+                    "{source_caps}"
+                );
+                assert!(
+                    source_structure.value("max-framerate").is_ok(),
+                    "{source_caps}"
+                );
+
+                let converted_text = converted_caps.to_string();
+                assert_eq!(
+                    converted_caps
+                        .structure(0)
+                        .unwrap()
+                        .get::<gst::Fraction>("framerate")
+                        .unwrap(),
+                    gst::Fraction::new(0, 1),
+                    "{converted_text}"
+                );
+                if dmabuf {
+                    assert!(
+                        converted_caps
+                            .features(0)
+                            .unwrap()
+                            .contains("memory:DMABuf"),
+                        "{converted_text}"
+                    );
+                    assert!(converted_text.contains("format=(string)DMA_DRM"));
+                    assert!(converted_text.contains("drm-format=(string)NV12"));
+                } else {
+                    assert!(
+                        converted_caps
+                            .features(0)
+                            .unwrap()
+                            .contains("memory:SystemMemory"),
+                        "{converted_text}"
+                    );
+                    assert!(converted_text.contains("format=(string)NV12"));
+                }
+
+                let encoder_text = encoder_caps.to_string();
+                let expected = if encoder_framerate > 0 {
+                    encoder_framerate
+                } else {
+                    0
+                };
+                assert_eq!(
+                    encoder_caps
+                        .structure(0)
+                        .unwrap()
+                        .get::<gst::Fraction>("framerate")
+                        .unwrap(),
+                    gst::Fraction::new(expected as i32, 1),
+                    "{encoder_text}"
+                );
+                assert!(
+                    encoder_caps.features(0).unwrap().contains(if dmabuf {
+                        "memory:DMABuf"
+                    } else {
+                        "memory:SystemMemory"
+                    }),
+                    "{encoder_text}"
+                );
+
+                pipeline.set_state(gst::State::Null).unwrap();
+            }
+        }
     }
 }
