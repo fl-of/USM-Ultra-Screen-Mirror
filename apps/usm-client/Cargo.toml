@@ -15,4 +15,5 @@ gstreamer = { version = "0.25", features = ["v1_20"] }
 gstreamer-app = { version = "0.25", features = ["v1_20"] }
 gstreamer-video = { version = "0.25", features = ["v1_22"] }
 
+signal-hook = { version = "0.4", default-features = false }
 socket2 = "0.6"

@@ -241,6 +241,7 @@ pub enum PushResult {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMeta {
+    pub session: u32,
     pub frame_id: u32,
     pub timestamp_us: u64,
     pub keyframe: bool,
@@ -250,6 +251,8 @@ pub struct FrameMeta {
 /// Reassembles one frame at a time. A newer frame always supersedes an
 /// incomplete older one: for a mirror, the newest picture wins.
 pub struct Reassembler {
+    cur_session: u32,
+    have_session: bool,
     cur_id: u32,
     last_id: u32,
     have_last: bool,
@@ -274,6 +277,8 @@ impl Default for Reassembler {
 impl Reassembler {
     pub fn new() -> Self {
         Self {
+            cur_session: 0,
+            have_session: false,
             cur_id: 0,
             last_id: 0,
             have_last: false,
@@ -296,6 +301,7 @@ impl Reassembler {
 
     pub fn meta(&self) -> Option<FrameMeta> {
         (self.complete && self.cur_count != 0).then_some(FrameMeta {
+            session: self.cur_session,
             frame_id: self.cur_id,
             timestamp_us: self.cur_ts,
             keyframe: self.cur_key,
@@ -350,8 +356,10 @@ impl Reassembler {
         let payload_len = h.payload_len as usize;
         if h.frag_count == 0
             || h.frag_index >= h.frag_count
+            || h.frame_size == 0
             || h.frame_size as usize > MAX_FRAME_SIZE
-            || h.frag_offset as usize + payload_len > h.frame_size as usize
+            || h.frag_offset as u64 + payload_len as u64 > h.frame_size as u64
+            || payload_len == 0
             || HEADER_LEN + payload_len > datagram.len()
         {
             self.stats.malformed_packets += 1;
@@ -360,6 +368,25 @@ impl Reassembler {
 
         self.stats.packets += 1;
         self.stats.bytes += payload_len as u64;
+
+        // A new sender process picks a new random session and restarts
+        // frame_id at zero. Without resetting the sequence state here, every
+        // frame from the restarted sender would look older than the previous
+        // run's last frame and be rejected as late.
+        if !self.have_session || h.session != self.cur_session {
+            if self.have_session && self.cur_count != 0 && !self.complete {
+                self.stats.frames_dropped += 1;
+            }
+            self.cur_session = h.session;
+            self.have_session = true;
+            self.have_last = false;
+            self.cur_id = 0;
+            self.last_id = 0;
+            self.cur_count = 0;
+            self.cur_size = 0;
+            self.received = 0;
+            self.complete = false;
+        }
 
         if self.cur_count == 0 {
             if self.have_last && !is_newer(h.frame_id, self.last_id) {
@@ -415,9 +442,13 @@ mod tests {
     use super::*;
 
     fn packets(frame_id: u32, data: &[u8], key: bool) -> Vec<Vec<u8>> {
+        packets_with_session(frame_id, 7, data, key)
+    }
+
+    fn packets_with_session(frame_id: u32, session: u32, data: &[u8], key: bool) -> Vec<Vec<u8>> {
         let mut p = Packetizer::new(64);
         let mut out = Vec::new();
-        p.packetize(frame_id, 7, 1234, key, data, |d| out.push(d.to_vec()));
+        p.packetize(frame_id, session, 1234, key, data, |d| out.push(d.to_vec()));
         out
     }
 
@@ -526,6 +557,70 @@ mod tests {
         p[20..22].copy_from_slice(&(u16::MAX).to_le_bytes());
         assert_eq!(r.push(&p), PushResult::Malformed);
         assert_eq!(r.stats.malformed_packets, 1);
+    }
+
+    #[test]
+    fn zero_length_or_empty_frames_are_rejected() {
+        let mut r = Reassembler::new();
+        let mut empty_frame = packets(1, &[0u8; 100], false)[0].clone();
+        // frame_size = 0 (bytes 24..28), payload_len = 0 (bytes 20..22).
+        empty_frame[20..22].copy_from_slice(&0u16.to_le_bytes());
+        empty_frame[24..28].copy_from_slice(&0u32.to_le_bytes());
+        empty_frame.truncate(HEADER_LEN);
+        assert_eq!(r.push(&empty_frame), PushResult::Malformed);
+
+        let mut zero_payload = packets(2, &[0u8; 100], false)[0].clone();
+        zero_payload[20..22].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(r.push(&zero_payload), PushResult::Malformed);
+
+        let mut huge_offset = packets(3, &[0u8; 100], false)[0].clone();
+        huge_offset[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(r.push(&huge_offset), PushResult::Malformed);
+        assert_eq!(r.stats.malformed_packets, 3);
+    }
+
+    #[test]
+    fn new_session_resets_frame_sequence() {
+        let old: Vec<u8> = (0..500u32).map(|i| i as u8).collect();
+        let new: Vec<u8> = (0..500u32).map(|i| (i as u8).wrapping_add(7)).collect();
+        let mut r = Reassembler::new();
+        for p in packets_with_session(100, 1, &old, true) {
+            r.push(&p);
+        }
+        assert_eq!(r.meta().unwrap().frame_id, 100);
+        r.recycle();
+
+        // The restarted sender starts at frame_id 0 with a new session.
+        let mut completed = false;
+        for p in packets_with_session(0, 2, &new, true) {
+            if r.push(&p) == PushResult::Complete {
+                completed = true;
+            }
+        }
+        assert!(completed);
+        let meta = r.meta().unwrap();
+        assert_eq!(meta.session, 2);
+        assert_eq!(meta.frame_id, 0);
+        assert_eq!(r.frame(), &new[..]);
+        assert_eq!(r.stats.late_packets, 0);
+    }
+
+    #[test]
+    fn session_change_drops_incomplete_frame() {
+        let old: Vec<u8> = vec![1; 300];
+        let new: Vec<u8> = vec![2; 300];
+        let mut r = Reassembler::new();
+        let old_packets = packets_with_session(10, 7, &old, false);
+        assert_eq!(r.push(&old_packets[0]), PushResult::Incomplete);
+
+        let new_packets = packets_with_session(0, 8, &new, true);
+        let mut last = PushResult::Incomplete;
+        for p in &new_packets {
+            last = r.push(p);
+        }
+        assert_eq!(last, PushResult::Complete);
+        assert_eq!(r.frame(), &new[..]);
+        assert_eq!(r.stats.frames_dropped, 1);
     }
 
     #[test]

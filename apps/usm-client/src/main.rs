@@ -1,6 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -8,6 +9,7 @@ use clap::{Parser, ValueEnum};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use signal_hook::consts::{SIGINT, SIGTERM};
 use socket2::{Domain, Protocol, Socket, Type};
 use usm_protocol::{Header, Kind, PushResult, Reassembler, CONTROL_PORT, VIDEO_PORT};
 
@@ -136,6 +138,7 @@ struct Receiver {
     mode: &'static str,
     /// Final sink, used to read its presentation statistics.
     sink: gst::Element,
+    stopped: AtomicBool,
 }
 
 impl Receiver {
@@ -267,6 +270,7 @@ impl Receiver {
             has_converter,
             mode,
             sink,
+            stopped: AtomicBool::new(false),
         })
     }
 
@@ -275,24 +279,29 @@ impl Receiver {
         Ok(())
     }
 
+    /// Transition the pipeline to NULL and wait for the transition to finish.
+    /// Idempotent: explicit fallback teardown and `Drop` may both call it.
     fn stop(&self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Err(err) = self.pipeline.set_state(gst::State::Null) {
+            eprintln!("usm-client: could not stop pipeline: {err}");
+        }
+        let (result, current, pending) = self.pipeline.state(Some(gst::ClockTime::from_seconds(5)));
+        if current != gst::State::Null || result.is_err() {
+            eprintln!(
+                "usm-client: pipeline did not reach NULL \
+                 (state {current:?}, pending {pending:?}, result {result:?})"
+            );
+        }
     }
 
     /// Return a pipeline error message, if one is waiting on the bus.
-    fn poll_error(&self) -> Option<String> {
+    fn poll_error(&self) -> Option<PipelineError> {
         let bus = self.pipeline.bus()?;
-        match bus.pop_filtered(&[gst::MessageType::Error]) {
-            Some(msg) => match msg.view() {
-                gst::MessageView::Error(err) => Some(format!(
-                    "{} ({})",
-                    err.error(),
-                    err.debug().unwrap_or_default()
-                )),
-                _ => None,
-            },
-            None => None,
-        }
+        let msg = bus.pop_filtered(&[gst::MessageType::Error])?;
+        classify_bus_message(&msg)
     }
 
     /// `waylandsink` reports what it actually rendered and dropped. A pad
@@ -324,6 +333,49 @@ impl Receiver {
             0
         }
     }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// `waylandsink` reports a closed output window as a pipeline error. For the
+/// receiver that is an intentional user action, not a streaming failure.
+const WINDOW_CLOSED_ERROR: &str = "Output window was closed";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipelineErrorKind {
+    WindowClosed,
+    Fatal,
+}
+
+#[derive(Debug)]
+struct PipelineError {
+    kind: PipelineErrorKind,
+    message: String,
+}
+
+fn is_window_closed_message(message: &str) -> bool {
+    message.trim() == WINDOW_CLOSED_ERROR
+}
+
+fn classify_bus_message(msg: &gst::Message) -> Option<PipelineError> {
+    let gst::MessageView::Error(err) = msg.view() else {
+        return None;
+    };
+    let text = err.error().message().to_string();
+    let kind = if is_window_closed_message(&text) {
+        PipelineErrorKind::WindowClosed
+    } else {
+        PipelineErrorKind::Fatal
+    };
+    let message = match err.debug() {
+        Some(debug) if !debug.is_empty() => format!("{text} ({debug})"),
+        _ => text,
+    };
+    Some(PipelineError { kind, message })
 }
 
 /// Accumulate inter-arrival or processing durations for one report interval.
@@ -530,14 +582,20 @@ fn main() -> Result<()> {
 
     let have_video = Arc::new(AtomicBool::new(false));
     let host_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&shutdown))
+            .with_context(|| format!("could not install handler for signal {signal}"))?;
+    }
 
-    spawn_hello(
+    let mut workers = Workers::spawn(
         Arc::clone(&control),
         args.host,
         args.control_port,
         Arc::clone(&have_video),
-    );
-    spawn_control(Arc::clone(&control), Arc::clone(&host_addr));
+        Arc::clone(&host_addr),
+        Arc::clone(&shutdown),
+    )?;
 
     let mut receiver = if args.dry_run {
         None
@@ -574,30 +632,48 @@ fn main() -> Result<()> {
     let mut last_sink_dropped: u64 = 0;
 
     loop {
+        if shutdown.load(Ordering::Relaxed) {
+            eprintln!("usm-client: shutting down");
+            break;
+        }
+
         // A sink that cannot handle the decoder's output format only fails
         // once real data arrives, so the fallback has to happen here.
-        if let Some(message) = receiver.as_ref().and_then(|r| r.poll_error()) {
-            eprintln!("usm-client: pipeline error: {message}");
-            let fallback = if receiver.as_ref().map(|r| r.mode) == Some("direct") {
-                Some("convert")
-            } else {
-                None
-            };
-            match fallback {
-                Some(mode) => {
-                    eprintln!("usm-client: retrying with the '{mode}' display path");
-                    if let Some(old) = receiver.as_ref() {
-                        old.stop();
-                    }
-                    let next = Receiver::build(mode, &args)?;
-                    next.start()?;
-                    receiver = Some(next);
-                    last_pushed = None;
-                    // A new sink starts its own cumulative counters.
-                    last_rendered = 0;
-                    last_sink_dropped = 0;
+        if let Some(error) = receiver.as_ref().and_then(|r| r.poll_error()) {
+            match error.kind {
+                PipelineErrorKind::WindowClosed => {
+                    eprintln!("usm-client: display window closed, shutting down");
+                    break;
                 }
-                None => return Err(anyhow!("pipeline failed: {message}")),
+                PipelineErrorKind::Fatal => {
+                    eprintln!("usm-client: pipeline error: {}", error.message);
+                    let fallback = if receiver.as_ref().map(|r| r.mode) == Some("direct") {
+                        Some("convert")
+                    } else {
+                        None
+                    };
+                    match fallback {
+                        Some(mode) => {
+                            eprintln!("usm-client: retrying with the '{mode}' display path");
+                            if let Some(old) = receiver.as_ref() {
+                                old.stop();
+                            }
+                            let next = Receiver::build(mode, &args)?;
+                            next.start()?;
+                            receiver = Some(next);
+                            last_pushed = None;
+                            // A new sink starts its own cumulative counters.
+                            last_rendered = 0;
+                            last_sink_dropped = 0;
+                        }
+                        None => {
+                            if let Some(host) = *host_addr.lock().unwrap() {
+                                send_bye(&control, host);
+                            }
+                            return Err(anyhow!("pipeline failed: {}", error.message));
+                        }
+                    }
+                }
             }
         }
 
@@ -694,7 +770,9 @@ fn main() -> Result<()> {
             Err(err)
                 if matches!(
                     err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(err) => return Err(err.into()),
         }
@@ -869,6 +947,16 @@ fn main() -> Result<()> {
             latency_samples = 0;
         }
     }
+
+    if let Some(receiver) = receiver.as_ref() {
+        receiver.stop();
+    }
+    drop(receiver);
+    workers.stop_and_join();
+    if let Some(host) = *host_addr.lock().unwrap() {
+        send_bye(&control, host);
+    }
+    Ok(())
 }
 
 /// Accepts `ip` or `ip:port`; a missing port means the default control port.
@@ -917,6 +1005,55 @@ struct SocketBuffers {
     send: usize,
 }
 
+/// Owns the discovery and control threads, and stops and joins them before
+/// the receiver exits (including on early error returns).
+struct Workers {
+    stop: Arc<AtomicBool>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Workers {
+    fn spawn(
+        socket: Arc<UdpSocket>,
+        host: Option<SocketAddr>,
+        control_port: u16,
+        have_video: Arc<AtomicBool>,
+        host_addr: Arc<Mutex<Option<SocketAddr>>>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let mut workers = Self {
+            stop: Arc::clone(&stop),
+            handles: Vec::new(),
+        };
+        workers.handles.push(spawn_hello(
+            Arc::clone(&socket),
+            host,
+            control_port,
+            have_video,
+            Arc::clone(&stop),
+        )?);
+        workers
+            .handles
+            .push(spawn_control(socket, host_addr, stop)?);
+        Ok(workers)
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for handle in self.handles.drain(..) {
+            if handle.join().is_err() {
+                eprintln!("usm-client: worker thread panicked");
+            }
+        }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 /// Broadcast a HELLO once a second until video starts flowing, so the sender
 /// learns where to send the stream.
 fn spawn_hello(
@@ -924,7 +1061,8 @@ fn spawn_hello(
     host: Option<SocketAddr>,
     control_port: u16,
     have_video: Arc<AtomicBool>,
-) {
+    stop: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("usm-hello".into())
         .spawn(move || {
@@ -932,25 +1070,58 @@ fn spawn_hello(
                 host.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::BROADCAST, control_port)));
             let packet = Header::control(Kind::Hello, 0).encode();
             loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 if !have_video.load(Ordering::Relaxed) && socket.send_to(&packet, target).is_err() {
                     eprintln!("usm-client: could not send HELLO to {target}: no route?");
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                // Sleep in short slices so Ctrl+C/shutdown does not wait a
+                // full second for this thread to notice the stop flag.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while !stop.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+                }
             }
         })
-        .ok();
+        .context("could not spawn HELLO thread")
 }
 
 /// Watch the control socket for the sender's HELLO-ACK. Its source address
 /// is the sender, and is the address keyframe requests have to go to.
-fn spawn_control(socket: Arc<UdpSocket>, host_addr: Arc<Mutex<Option<SocketAddr>>>) {
+fn spawn_control(
+    socket: Arc<UdpSocket>,
+    host_addr: Arc<Mutex<Option<SocketAddr>>>,
+    stop: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("usm-control".into())
         .spawn(move || {
             let mut buf = [0u8; 512];
             loop {
-                let Ok((n, from)) = socket.recv_from(&mut buf) else {
-                    continue;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (n, from) = match socket.recv_from(&mut buf) {
+                    Ok(value) => value,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(err) => {
+                        eprintln!("usm-client: control socket receive failed: {err}");
+                        break;
+                    }
                 };
                 let Some(h) = Header::decode(&buf[..n]) else {
                     continue;
@@ -964,11 +1135,16 @@ fn spawn_control(socket: Arc<UdpSocket>, host_addr: Arc<Mutex<Option<SocketAddr>
                 }
             }
         })
-        .ok();
+        .context("could not spawn control thread")
 }
 
 fn request_keyframe(socket: &UdpSocket, target: SocketAddr) {
     let packet = Header::control(Kind::KeyframeRequest, 0).encode();
+    let _ = socket.send_to(&packet, target);
+}
+
+fn send_bye(socket: &UdpSocket, target: SocketAddr) {
+    let packet = Header::control(Kind::Bye, 0).encode();
     let _ = socket.send_to(&packet, target);
 }
 
@@ -1098,5 +1274,123 @@ mod pipeline_tests {
         assert!(luma.max > 0, "the repaired frame must not be black");
 
         pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn window_close_is_classified_as_normal_exit_but_other_errors_are_fatal() {
+        gst::init().unwrap();
+
+        let closed = gst::message::Error::new(gst::CoreError::StateChange, WINDOW_CLOSED_ERROR);
+        let err = classify_bus_message(&closed).expect("error message classified");
+        assert_eq!(err.kind, PipelineErrorKind::WindowClosed);
+        assert_eq!(err.message, WINDOW_CLOSED_ERROR);
+
+        let fatal = gst::message::Error::new(gst::CoreError::StateChange, "decoder failed");
+        let err = classify_bus_message(&fatal).expect("error message classified");
+        assert_eq!(err.kind, PipelineErrorKind::Fatal);
+        assert!(err.message.contains("decoder failed"));
+    }
+
+    #[test]
+    fn receiver_stop_reaches_null_once_and_is_idempotent() {
+        gst::init().unwrap();
+
+        let pipeline = gst::Pipeline::new();
+        let appsrc = gst_app::AppSrc::builder().build();
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", false)
+            .build()
+            .unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        pipeline.add_many([src.clone(), sink.clone()]).unwrap();
+        gst::Element::link_many([src, sink.clone()]).unwrap();
+
+        let receiver = Receiver {
+            pipeline,
+            appsrc,
+            stats: Arc::new(PipelineStats::default()),
+            has_converter: false,
+            mode: "test",
+            sink,
+            stopped: AtomicBool::new(false),
+        };
+        receiver.start().unwrap();
+        let (result, current, _) = receiver
+            .pipeline
+            .state(Some(gst::ClockTime::from_seconds(1)));
+        assert!(result.is_ok(), "pipeline failed to start: {result:?}");
+        assert_eq!(current, gst::State::Playing);
+
+        receiver.stop();
+        assert_eq!(receiver.pipeline.current_state(), gst::State::Null);
+        assert!(receiver.stopped.load(Ordering::Acquire));
+        receiver.stop();
+        assert_eq!(receiver.pipeline.current_state(), gst::State::Null);
+    }
+
+    #[test]
+    fn receiver_polls_window_close_error_from_bus() {
+        gst::init().unwrap();
+
+        let pipeline = gst::Pipeline::new();
+        let appsrc = gst_app::AppSrc::builder().build();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        pipeline
+            .add_many([appsrc.clone().upcast::<gst::Element>(), sink.clone()])
+            .unwrap();
+        gst::Element::link_many([appsrc.clone().upcast(), sink.clone()]).unwrap();
+
+        let receiver = Receiver {
+            pipeline: pipeline.clone(),
+            appsrc,
+            stats: Arc::new(PipelineStats::default()),
+            has_converter: false,
+            mode: "test",
+            sink,
+            stopped: AtomicBool::new(false),
+        };
+
+        let bus = pipeline.bus().unwrap();
+        bus.post(gst::message::Error::new(
+            gst::CoreError::StateChange,
+            WINDOW_CLOSED_ERROR,
+        ))
+        .unwrap();
+        let error = receiver.poll_error().expect("window close error");
+        assert_eq!(error.kind, PipelineErrorKind::WindowClosed);
+    }
+
+    #[test]
+    fn worker_threads_stop_and_join_promptly() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (socket, _) = make_socket(addr, false).unwrap();
+        let have_video = Arc::new(AtomicBool::new(true));
+        let host_addr = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers = Workers::spawn(
+            socket,
+            Some("127.0.0.1:9".parse().unwrap()),
+            9,
+            have_video,
+            host_addr,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let started = Instant::now();
+        drop(workers);
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "worker shutdown took {:?}",
+            started.elapsed()
+        );
     }
 }

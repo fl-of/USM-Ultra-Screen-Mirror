@@ -184,6 +184,54 @@ fn lossy_loopback_delivers_the_intact_frames() {
 }
 
 #[test]
+fn restarted_sender_with_new_session_is_accepted() {
+    let tx = big_socket();
+    let rx = big_socket();
+    let peer = rx.local_addr().unwrap();
+    rx.set_nonblocking(true).unwrap();
+
+    let mut packetizer = Packetizer::new(300);
+    let mut reassembler = Reassembler::new();
+    let mut buf = [0u8; 2048];
+
+    let mut send_frame = |session: u32, frame_id: u32| {
+        let data = frame_bytes(900, (frame_id % 251) as u8);
+        let mut datagrams = Vec::new();
+        packetizer.packetize(frame_id, session, 1234, true, &data, |d| {
+            datagrams.push(d.to_vec())
+        });
+        for d in &datagrams {
+            tx.send_to(d, peer).unwrap();
+        }
+        let mut complete = false;
+        loop {
+            match rx.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    if reassembler.push(&buf[..n]) == PushResult::Complete {
+                        assert_eq!(reassembler.frame(), &data[..]);
+                        assert_eq!(reassembler.meta().unwrap().session, session);
+                        assert_eq!(reassembler.meta().unwrap().frame_id, frame_id);
+                        reassembler.recycle();
+                        complete = true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("receive failed: {err}"),
+            }
+        }
+        assert!(
+            complete,
+            "frame {frame_id} from session {session} did not complete"
+        );
+    };
+
+    send_frame(1, 90);
+    // A restarted sender picks a new session and starts again at frame 0.
+    send_frame(2, 0);
+    assert_eq!(reassembler.stats.late_packets, 0);
+}
+
+#[test]
 fn hello_and_keyframe_request_round_trip() {
     let tx = big_socket();
     let rx = big_socket();

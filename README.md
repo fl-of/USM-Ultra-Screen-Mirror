@@ -125,7 +125,9 @@ transport, decode, submitted vs rendered frames, queue depth and keyframe
 recovery. See [docs/architecture.md §6](docs/architecture.md) for the fields.
 
 Two UDP ports are used: **47800** for discovery and control (`HELLO`,
-`HELLO-ACK`, keyframe requests) and **47801** for the video stream.
+`HELLO-ACK`, keyframe requests, `BYE`) and **47801** for the video stream.
+Closing the receiver's display window, pressing Ctrl+C, or sending `SIGTERM`
+stops the receiver cleanly; the sender keeps waiting for the next `HELLO`.
 
 ## Launchers (double-click)
 

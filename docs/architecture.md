@@ -156,6 +156,12 @@ sends keyframe requests.
   is bounded by `--keyframe-interval-ms` (default 250 ms).
 - **Late data is useless.** Once a newer frame has been accepted, older
   fragments are discarded immediately.
+- **Sender restart is a new sequence.** A different `session` resets frame
+  ordering and drops any incomplete frame from the old sender, so a restarted
+  sender that starts again at frame 0 is accepted immediately.
+- **Malformed fragments are rejected.** Zero-sized frames or payloads,
+  out-of-range fragments and offsets are counted as malformed and never
+  allocated or copied into a frame buffer.
 
 ### Why not RTP
 
@@ -287,7 +293,8 @@ arrives; the sender answers with `HELLO-ACK` and starts sending video to
 `<receiver ip>:47801`. `--peer <ip>` bypasses discovery entirely.
 
 The sender keeps the last known peer address, so a restarted receiver only
-has to send one more `HELLO`.
+has to send one more `HELLO`. On a graceful receiver exit it sends `BYE`; an
+unpinned sender then stops transmitting until the next `HELLO`.
 
 ---
 
@@ -377,6 +384,17 @@ end to end on one machine, and `tools/usm-e2e-test.sh` runs the real
 Lenovo → Wi-Fi → Chromebook test and reports the CPU the receive chain
 uses.
 
+### 5.3 Shutdown
+
+`usm-client` exits normally on `SIGINT`/`SIGTERM` and when the display
+window is closed (`waylandsink` reports `Output window was closed`). All
+exits stop the pipeline to `NULL` and wait for the transition before the
+pipeline is dropped, then stop and join the discovery and control threads
+and send `BYE` to a known sender. Unexpected pipeline errors still exit
+non-zero with the original GStreamer error. This prevents the
+`Trying to dispose element ... while in PLAYING` warnings and avoids leaving
+threads or a running pipeline behind on error paths.
+
 The probe's test stream is generated deterministically: every attempt writes
 to its own unique temporary file and the result is published with an atomic
 `mv`, so a failed attempt can never leave a half-written file that blocks the
@@ -465,6 +483,8 @@ behind.
 | Packet loss | incomplete frame dropped, keyframe requested |
 | Encoded frame dropped by the outbox | IDR requested, predictive frames gated until it arrives |
 | Decoder error | pipeline bus error is reported with the GStreamer debug string |
+| Display window closed | normal receiver exit (not an error) |
+| Receiver `SIGINT`/`SIGTERM` | normal exit: pipeline `NULL`, worker threads joined, `BYE` sent |
 | No video for 3 s | client resumes `HELLO` broadcasts |
 
 ### Verified so far
